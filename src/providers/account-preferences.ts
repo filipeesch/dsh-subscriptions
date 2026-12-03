@@ -83,6 +83,24 @@ export class AccountPreferencesAdapter extends LlmAdapter {
       )) ?? []
     )
   }
+  /**
+   * Whether the account's route serves `model`. Account validation on the
+   * request path (capability resolution and dispatch) asks the adapter's last
+   * usable catalog first: it answers without waiting for a refresh, so a tool
+   * result is not held behind model discovery. Only a snapshot that cannot
+   * confirm the model falls through to the bounded discovery read.
+   */
+  private async serves(account: string, model: string): Promise<boolean> {
+    if (
+      (await this.options.adapter.confirmsOwnModel?.(
+        this.options.provider,
+        account,
+        model,
+      )) === true
+    )
+      return true
+    return (await this.models(account)).some((entry) => entry.id === model)
+  }
   private async requireAccount(
     account: string,
     model: string,
@@ -93,7 +111,7 @@ export class AccountPreferencesAdapter extends LlmAdapter {
       (independent
         ? this.preference(account)?.independentEntry !== true
         : !accountAllowsPool(this.preference(account), model)) ||
-      !(await this.models(account)).some((entry) => entry.id === model)
+      !(await this.serves(account, model))
     ) {
       throw new LlmError(
         `Account route unavailable: ${this.options.provider}/${account}/${model}`,

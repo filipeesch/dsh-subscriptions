@@ -206,6 +206,9 @@ export function buildClaudeProvider(deps: ProviderBuildDeps): BuiltProvider {
     defaultEffortOf: (model: string) => defaultEffortOf('claude', model),
     contextWindowOf: (model) => deps.preferences.contextWindow(model, 'claude'),
     resolveCliVersion: () => deps.claudeVersion.resolve(),
+    // Generation presents what discovery has already established: a tool
+    // result must never wait for the registry or a local CLI probe.
+    serveCliVersion: () => deps.claudeVersion.serve().version,
     promptCacheTtl: deps.claudePromptCacheTtl,
     // The Manage dialog's per-route override, re-read from the settings
     // store on every request so a save applies from the next turn.

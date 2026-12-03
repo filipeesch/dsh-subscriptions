@@ -41,6 +41,26 @@ import { streamAccountWithReplay } from './replay.js'
 /** Member-selection strategy: plain priority failover or quota-aware scheduling. */
 export type PoolStrategy = 'priority' | 'quota_aware' | 'quota_normalized'
 
+/**
+ * What automatic pool assembly learns from the request that triggered it. It
+ * exists so an account whose catalog is still unknown cannot hold a request
+ * that its exclusion already decides.
+ */
+export interface FamilyAssembly {
+  /** The route whose automatic account pool the request needs. */
+  provider: string
+  model: string
+  /**
+   * Whether a cold account's catalog can still change this request's routing.
+   * Absent means that cannot be established, so its bounded discovery is
+   * waited for as before.
+   */
+  coldAccountMatters?: (
+    provider: ProviderId,
+    account: string,
+  ) => Promise<boolean>
+}
+
 export interface PoolAdapterOptions {
   /** The live subscription adapters, by provider route. */
   adapters: Partial<Record<ProviderId, AccountAwareAdapter>>
@@ -54,7 +74,7 @@ export interface PoolAdapterOptions {
   /** Resolve legacy account aliases before pool deduplication and cache identity. */
   resolveAccount?: (provider: ProviderId, account: string) => Promise<string>
   /** Account pools (auto-aggregated plus config overrides), resolved lazily. */
-  families: () => Promise<Map<string, PoolDefinition>>
+  families: (assembly?: FamilyAssembly) => Promise<Map<string, PoolDefinition>>
   /** User-configured extra picker entries (heterogeneous fallbacks), by pool id. */
   tiers: Record<string, PoolMemberRef[]>
   onWarn: (message: string) => void
@@ -84,9 +104,14 @@ export class PoolAdapter extends LlmAdapter {
    * provider's catalog and account store, so recompute at most this often.
    * Auth changes bump {@link generation} so a stale snapshot cannot land.
    */
-  private poolsCache:
-    { at: number; pools: Map<string, PoolDefinition> } | undefined
-  private poolsInflight: Promise<Map<string, PoolDefinition>> | undefined
+  private readonly poolsCache = new Map<
+    string,
+    { at: number; pools: Map<string, PoolDefinition> }
+  >()
+  private readonly poolsInflight = new Map<
+    string,
+    Promise<Map<string, PoolDefinition>>
+  >()
   private generation = 0
 
   constructor(private readonly options: PoolAdapterOptions) {
@@ -96,8 +121,8 @@ export class PoolAdapter extends LlmAdapter {
   /** Drop the pools snapshot so the next read reflects the current accounts. */
   invalidate(): void {
     this.generation += 1
-    this.poolsCache = undefined
-    this.poolsInflight = undefined
+    this.poolsCache.clear()
+    this.poolsInflight.clear()
   }
 
   /** Warn once per distinct message (pools() runs on every request). */
@@ -123,33 +148,77 @@ export class PoolAdapter extends LlmAdapter {
     return result
   }
 
+  /**
+   * Whether an account whose catalog is still unknown could change the routing
+   * of a request for `model`. Existing health and quota evidence already
+   * excludes it when either says it cannot serve, so its unknown catalog cannot
+   * matter and the request must not wait for it.
+   */
+  private async coldAccountMatters(
+    provider: ProviderId,
+    account: string,
+    model: string,
+  ): Promise<boolean> {
+    if (!this.options.health.isMemberAvailable(provider, account, model))
+      return false
+    const quota = await this.options.usage.quotaFor(
+      { provider, account, model },
+      this.options.strategy === 'quota_normalized',
+    )
+    return quota.exhausted !== true
+  }
+
   /** Account pools (auto-aggregated plus config overrides) with usable members. */
-  private async familyPools(): Promise<Map<string, PoolDefinition>> {
+  private async familyPools(
+    route?: Pick<FamilyAssembly, 'provider' | 'model'>,
+  ): Promise<Map<string, PoolDefinition>> {
+    const assembly: FamilyAssembly | undefined =
+      route === undefined
+        ? undefined
+        : {
+            ...route,
+            coldAccountMatters: (provider, account) =>
+              this.coldAccountMatters(provider, account, route.model),
+          }
     return this.usable(
-      new Map<string, PoolDefinition>(await this.options.families()),
+      new Map<string, PoolDefinition>(await this.options.families(assembly)),
     )
   }
 
-  /** All pools (account pools merged with extra tiers) with usable members. */
-  private async pools(): Promise<Map<string, PoolDefinition>> {
-    const cached = this.poolsCache
+  /**
+   * All pools (account pools merged with extra tiers) with usable members.
+   * Request snapshots are keyed by provider and model; listing is unscoped.
+   */
+  private async pools(
+    route?: Pick<FamilyAssembly, 'provider' | 'model'>,
+  ): Promise<Map<string, PoolDefinition>> {
+    const key = route === undefined ? '' : poolKey(route.provider, route.model)
+    const cached = this.poolsCache.get(key)
     if (cached !== undefined && Date.now() - cached.at < POOLS_CACHE_TTL_MS)
       return cached.pools
     const gen = this.generation
-    this.poolsInflight ??= this.assemblePools()
-      .then((pools) => {
-        if (this.generation === gen) this.poolsCache = { at: Date.now(), pools }
-        return pools
-      })
-      .finally(() => {
-        this.poolsInflight = undefined
-      })
-    return this.poolsInflight
+    let inflight = this.poolsInflight.get(key)
+    if (inflight === undefined) {
+      inflight = this.assemblePools(route)
+        .then((pools) => {
+          if (this.generation === gen)
+            this.poolsCache.set(key, { at: Date.now(), pools })
+          return pools
+        })
+        .finally(() => {
+          if (this.poolsInflight.get(key) === inflight)
+            this.poolsInflight.delete(key)
+        })
+      this.poolsInflight.set(key, inflight)
+    }
+    return inflight
   }
 
   /** Recompute the pools snapshot (account pools merged with extra tiers). */
-  private async assemblePools(): Promise<Map<string, PoolDefinition>> {
-    const pools = await this.familyPools()
+  private async assemblePools(
+    route?: Pick<FamilyAssembly, 'provider' | 'model'>,
+  ): Promise<Map<string, PoolDefinition>> {
+    const pools = await this.familyPools(route)
     for (const [id, members] of Object.entries(this.options.tiers)) {
       if (members.length === 0) continue
       const owner = members[0].provider
@@ -192,7 +261,7 @@ export class PoolAdapter extends LlmAdapter {
    * fail over, one account is pinned, or a configured tier).
    */
   async owns(provider: ProviderId, model: string): Promise<boolean> {
-    return (await this.pools()).has(poolKey(provider, model))
+    return (await this.pools({ provider, model })).has(poolKey(provider, model))
   }
 
   /**
@@ -232,7 +301,9 @@ export class PoolAdapter extends LlmAdapter {
     provider: string,
     model: string,
   ): Promise<LlmResolvedModelInfo> {
-    const definition = (await this.pools()).get(poolKey(provider, model))
+    const definition = (await this.pools({ provider, model })).get(
+      poolKey(provider, model),
+    )
     if (definition === undefined)
       throw new LlmError(`unknown pool model "${model}"`, 'NO_ADAPTER')
     const resolved: LlmResolvedModelInfo[] = []
@@ -298,9 +369,9 @@ export class PoolAdapter extends LlmAdapter {
    * Pure quota/rate exhaustion retains RATE_LIMIT and this pool's earliest recovery hint.
    */
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const definition = (await this.pools()).get(
-      poolKey(options.provider, options.model),
-    )
+    const definition = (
+      await this.pools({ provider: options.provider, model: options.model })
+    ).get(poolKey(options.provider, options.model))
     if (definition === undefined)
       throw new LlmError(`unknown pool model "${options.model}"`, 'NO_ADAPTER')
     const members = await this.concrete(definition.members)

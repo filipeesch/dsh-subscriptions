@@ -12,7 +12,7 @@ export class CodexClientVersionCache extends NpmCliVersionCache {
     super({
       url: CODEX_VERSION_URL,
       label: 'Codex',
-      floor: () => ({ version: CODEX_CLIENT_VERSION, source: 'fallback' }),
+      fallback: { version: CODEX_CLIENT_VERSION, source: 'fallback' },
       ...(fetchFn === undefined ? {} : { fetchFn }),
       ...(now === undefined ? {} : { now }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),

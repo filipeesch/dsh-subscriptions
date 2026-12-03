@@ -62,6 +62,28 @@ export interface AccountAwareAdapter extends LlmAdapter {
     account: string,
   ): Promise<readonly LlmModelInfo[] | undefined>
   /**
+   * The account's own catalog for one request, without waiting for a refresh.
+   * A stale snapshot answers while a bounded refresh runs, a cold cache stays
+   * within the request's discovery bound, and `undefined` means nothing usable
+   * was known — the caller then runs its own bounded discovery. Absent when
+   * the provider keeps no catalog this route may read.
+   */
+  requestOwnModels?(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[] | undefined>
+  /**
+   * Whether the account's last usable catalog confirms `model`, without
+   * waiting for a refresh. A stale-but-confirming snapshot answers `true` and
+   * refreshes behind a bound of its own; `false` means nothing local confirms
+   * the model, so the caller runs its own bounded discovery.
+   */
+  confirmsOwnModel?(
+    provider: string,
+    account: string,
+    model: string,
+  ): Promise<boolean>
+  /**
    * Capability resolution of the provider's OWN models, bypassing the pool
    * delegation. The pool resolves its members through this — an account pool
    * reuses the catalog wire id (e.g. `gpt-5.4`), so resolveModel would

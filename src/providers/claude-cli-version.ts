@@ -1,4 +1,8 @@
-import { claudeCliVersionFloor } from './claude.js'
+import {
+  CLAUDE_CLI_FALLBACK_VERSION,
+  claudeCliVersionFloor,
+  detectClaudeVersion,
+} from './claude.js'
 import type { FetchFn } from './common.js'
 import { NpmCliVersionCache } from './npm-cli-version.js'
 
@@ -12,19 +16,22 @@ export const CLAUDE_CLI_VERSION_URL =
 
 /**
  * Lazy, shared-per-plugin lookup of Claude Code's newest release, never
- * below the local CLI or the bundled fallback version.
+ * below the local CLI or the bundled fallback version. The local probe runs
+ * asynchronously during a discovery, so a request reads {@link serve} and
+ * never shells out or joins the lookup.
  */
 export class ClaudeCliVersionCache extends NpmCliVersionCache {
   constructor(
     fetchFn?: FetchFn,
     now?: () => number,
     timeoutMs?: number,
-    detect?: () => string,
+    detect: () => string | Promise<string> = detectClaudeVersion,
   ) {
     super({
       url: CLAUDE_CLI_VERSION_URL,
       label: 'Claude Code',
-      floor: () => claudeCliVersionFloor(detect),
+      fallback: { version: CLAUDE_CLI_FALLBACK_VERSION, source: 'fallback' },
+      detect: async () => claudeCliVersionFloor(await detect()),
       ...(fetchFn === undefined ? {} : { fetchFn }),
       ...(now === undefined ? {} : { now }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
