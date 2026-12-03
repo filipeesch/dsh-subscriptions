@@ -17,7 +17,7 @@ import {
   mountAgentLoopTestHarness,
 } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { AgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { saveAccountSession } from '../src/auth/store.js'
 import {
   CLAUDE_API_URL,
@@ -163,18 +163,38 @@ async function seedStaleCatalog(
   await writeFile(path, JSON.stringify(store))
 }
 
-/** Register one local tool the simulated model can call. */
+/**
+ * Register one local tool the simulated model can call.
+ *
+ * The definition is written out rather than taken from a test fixture: the
+ * fixture helper moved between supported DSH versions, while this shape is
+ * the same in every version's tool contract.
+ */
 function registerEchoTool(ctx: Context): void {
-  ctx.tools.register(
-    defineContentToolFixture({
-      name: 'echo',
-      description: 'Echo one value back to the caller.',
-      parameters: { value: { type: 'string', required: true } },
-      async execute(args) {
-        return [{ type: 'text', text: `echo:${args.value}` }]
+  const definition: ToolDefinition = {
+    name: 'echo',
+    description: 'Echo one value back to the caller.',
+    parameters: {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
       },
-    }),
-  )
+      render: (_args, value) => [
+        { type: 'text', text: String((value as { text: string }).text) },
+      ],
+    },
+    async execute(args) {
+      const value = (args as { value?: unknown }).value
+      return { text: `echo:${String(value)}` }
+    },
+  }
+  ctx.tools.register(definition)
 }
 
 /** Anthropic SSE carrying one text block. */
