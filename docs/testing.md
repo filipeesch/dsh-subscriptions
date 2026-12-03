@@ -528,9 +528,29 @@ the external card label drops the model scope. Specs that failed:
 `minimax-usage`, `external-usage-controller`, `subscription-usage-badge`;
 baseline label-expression replay.
 
+**Request preparation waited on optional refreshes.** A Claude or Codex request
+after a tool result held on the account's catalog refresh — including through
+default-pool membership — and Claude generation awaited the CLI version
+resolver, whose floor can run a local probe. Background refreshes also skipped
+the auth retry, reseeded invalidated snapshots, and shared a refresh past its
+deadline. Re-introduced one at a time as: the route reads the picker catalog,
+pool assembly does the same, generation resolves capabilities without the
+selected account and awaits the resolver, the refresh skips the auth retry, the
+invalidation fence is ignored, an expired read keeps its in-flight slot, the
+failed-discovery carry is dropped, and the version sources wait for each other.
+The round-2 additions are re-introduced as: pool assembly waits for every cold
+account again, a provider-wide invalidation stops fencing unopened accounts, a
+stale listing may reopen the fence, and the quota poll joins the awaiting CLI
+lookup. Specs that failed: `request-preparation` and
+`request-preparation-round-trip` (the default pool with a quota exclusion, and a
+quota-excluded cold account with npm held, for Claude and Codex); the Cursor
+control passed throughout.
+
 The MiniMax entry was replayed on 2026-10-06 against `pnpm test`. The current
 host E2E also checks MiniMax's fixture windows through the RPC and both UI
-locations. Neither layer proves a real account's entitlement or response.
+locations. Neither layer proves a real account's entitlement or response. The
+request-preparation entry was replayed on 2026-12-03 against the two specs it
+names, once per listed re-introduction.
 
 The dialog-surface entry is the first bug the host E2E's own checks catch. The
 rest of that driver was checked against injected faults before a bug covered it:

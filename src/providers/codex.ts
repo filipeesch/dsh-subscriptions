@@ -41,6 +41,7 @@ import {
   mapFetchFailure,
   mergeReasoning,
   ModelCatalogCache,
+  catalogFence,
   discoverAcrossAccounts,
   discoverOrRetryAuth,
   isDiscoveryAborted,
@@ -954,11 +955,54 @@ export class CodexAdapter extends LlmAdapter {
   private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
   /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
   private catalogOwner: string | undefined
+  /** Invalidation fences for the per-account stores: a held clear cannot reseed. */
+  private readonly fence = catalogFence()
+  /** Bumped on a full invalidation, so a stale refresh cannot touch a newer login. */
+  private catalogGeneration = 0
+  /** Per-account invalidation counter; combined with {@link catalogGeneration}. */
+  private readonly accountGenerations = new Map<string, number>()
 
   constructor(private readonly options: CodexAdapterOptions) {
     super()
     codexClientVersion(options.clientVersion)
     this.catalog = new ModelCatalogCache(options.catalogStore)
+  }
+
+  /** The bound one request may spend on catalog evidence. */
+  private requestDiscoveryMs(): number {
+    return this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS
+  }
+
+  /** A token that changes when the account's catalog is invalidated. */
+  private epochOf(account: string): number {
+    return (
+      this.catalogGeneration * 1_000_003 +
+      (this.accountGenerations.get(account) ?? 0)
+    )
+  }
+
+  /**
+   * Background discovery for request-time reads. It reuses explicit listing's
+   * auth retry: a 401 forces one credential refresh, and a second rejection
+   * invalidates the snapshot — unless a newer login already fenced this
+   * generation.
+   */
+  private refreshCatalog(
+    account: string,
+    catalog: ModelCatalogCache,
+    epoch: number,
+  ): () => Promise<DiscoveredModel[]> {
+    const signal = AbortSignal.timeout(this.requestDiscoveryMs())
+    return () =>
+      discoverOrRetryAuth(
+        (force) => this.options.tokens.session(account, force),
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
+        () => this.fetchCatalog(account, signal),
+      )
   }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
@@ -985,9 +1029,16 @@ export class CodexAdapter extends LlmAdapter {
     if (account === undefined) {
       for (const cache of this.accountCatalogs.values()) cache.invalidate()
       this.accountCatalogs.clear()
+      this.catalogGeneration += 1
+      // Unopened secondary caches must not seed from snapshots this reset
+      // cleared (the store write may still be in flight).
+      this.fence.fenceAll()
     } else {
       this.accountCatalogs.get(account)?.invalidate()
       this.accountCatalogs.delete(account)
+      this.accountGenerations.set(account, this.epochOf(account) + 1)
+      // A held clear must not reseed the next cache this account opens.
+      this.fence.fence(account)
     }
     if (
       account === undefined ||
@@ -1012,7 +1063,11 @@ export class CodexAdapter extends LlmAdapter {
     }
     let cache = this.accountCatalogs.get(key)
     if (cache === undefined) {
-      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(key))
+      cache = new ModelCatalogCache(
+        this.options.accountCatalogStore?.(key),
+        undefined,
+        { seedFromDisk: this.fence.seeds(key) },
+      )
       this.accountCatalogs.set(key, cache)
     }
     return cache
@@ -1054,6 +1109,46 @@ export class CodexAdapter extends LlmAdapter {
       return undefined
     const known = (await this.catalogFor(account)).lastKnown()
     return known === undefined ? undefined : this.listed(provider, known)
+  }
+
+  /**
+   * The account's last usable catalog for one request, without waiting for a
+   * refresh. A stale snapshot answers while a bounded refresh runs; a cold
+   * cache stays within the request's discovery bound; `undefined` means
+   * nothing usable was known, so the caller runs its own bounded discovery.
+   */
+  async requestOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[] | undefined> {
+    if (!(await this.options.tokens.hasSession(account))) return undefined
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    await catalog.ready()
+    // Nothing usable sends the caller to its own bounded discovery instead of
+    // waiting here; with a snapshot, the bounded refresh runs behind it.
+    if (catalog.lastKnown() === undefined) return undefined
+    const epoch = this.epochOf(account)
+    const models = await catalog.request(
+      this.refreshCatalog(account, catalog, epoch),
+      {
+        timeoutMs: this.requestDiscoveryMs(),
+        onRefreshed: () => {
+          if (this.epochOf(account) === epoch) this.fence.opened(account)
+        },
+      },
+    )
+    return models === undefined ? undefined : this.listed(provider, models)
+  }
+
+  /** Request-path eligibility: the account's last usable catalog names the model. */
+  async confirmsOwnModel(
+    provider: string,
+    account: string,
+    model: string,
+  ): Promise<boolean> {
+    const models = await this.requestOwnModels(provider, account)
+    return models?.some((entry) => entry.id === model) ?? false
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -1115,15 +1210,23 @@ export class CodexAdapter extends LlmAdapter {
     }
     if (!this.options.discovery) return this.staticModels(provider)
     const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
     try {
       // The fetcher runs only on a cache miss, and resolves the session
       // through the refresh-aware path so an expired access token renews here
       // instead of failing discovery into the static fallback.
       const discovered = await discoverOrRetryAuth(
         (force) => this.options.tokens.session(account, force),
-        catalog,
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
         () => catalog.get(() => this.fetchCatalog(account, signal)),
       )
+      // Only a result owned by the current generation may reopen the fence:
+      // a listing that began before an invalidation cannot restore eligibility.
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
       return this.listed(provider, discovered)
     } catch (error: unknown) {
       // A cancelled discovery must not fall back to the static catalog — the
@@ -1180,7 +1283,16 @@ export class CodexAdapter extends LlmAdapter {
         : [account]
     return discoverAcrossAccounts(accounts, async (account) => {
       const catalog = await this.catalogFor(account)
-      const models = await catalog.resolve(() => this.fetchCatalog(account))
+      const epoch = this.epochOf(account)
+      const models = await catalog.request(
+        this.refreshCatalog(account, catalog, epoch),
+        {
+          timeoutMs: this.requestDiscoveryMs(),
+          onRefreshed: () => {
+            if (this.epochOf(account) === epoch) this.fence.opened(account)
+          },
+        },
+      )
       return models?.find((entry) => entry.id === model)
     })
   }

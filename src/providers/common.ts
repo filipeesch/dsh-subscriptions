@@ -868,6 +868,12 @@ export async function discoverAcrossAccounts(
 /** How long a discovered catalog is trusted before re-fetching. */
 export const DISCOVERY_TTL_MS = 5 * 60_000
 
+/**
+ * How long a request-time read serves the fallback after a failed discovery
+ * instead of re-asking the endpoint. Explicit listing is not affected.
+ */
+export const REQUEST_FAILURE_BACKOFF_MS = 5_000
+
 /** A durable snapshot of one provider's discovered catalog. */
 export interface CatalogSnapshot<Model = DiscoveredModel> {
   /** Epoch milliseconds of the successful fetch that produced it. */
@@ -906,11 +912,25 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
   private seedDisabled = false
   /** Bumped by {@link invalidate} so a loser in-flight fetch cannot write back. */
   private generation = 0
+  /** Identity of the latest refresh, so an abandoned attempt cannot publish. */
+  private attemptSeq = 0
+  /** Attempts a request read gave up on: their late replies are discarded. */
+  private readonly abandoned = new Set<number>()
+  /** When the last fetch failed, so a request read serves its fallback instead of retrying. */
+  private failedAt: number | undefined
 
   constructor(
     private readonly persistence?: CatalogPersistence<Model>,
     private readonly ttlMs = DISCOVERY_TTL_MS,
-  ) {}
+    options: { seedFromDisk?: boolean } = {},
+  ) {
+    // A cache fenced by an invalidation may still persist what it fetches; it
+    // just may not seed from a store whose clear has not landed yet.
+    if (options.seedFromDisk === false) {
+      this.seedDisabled = true
+      this.seeded = Promise.resolve()
+    }
+  }
 
   /**
    * The cached catalog when fresh, without fetching.
@@ -958,17 +978,28 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
   private refresh(fetcher: () => Promise<Model[]>): Promise<Model[]> {
     if (this.inflight !== undefined) return this.inflight
     const gen = this.generation
+    const attempt = ++this.attemptSeq
     const pending = fetcher()
       .then((models) => {
-        if (this.generation !== gen) return models
+        // An abandoned attempt must not publish: a newer read may own the slot.
+        if (this.generation !== gen || this.abandoned.delete(attempt))
+          return models
+        this.failedAt = undefined
         const snapshot: CatalogSnapshot<Model> = { at: Date.now(), models }
         this.entry = snapshot
         // Write-through is fire-and-forget: a failed save only costs durability.
         void this.persistence?.save(snapshot).catch(() => undefined)
         return models
       })
+      .catch((error: unknown) => {
+        // Cancellation says nothing about the endpoint; only a real failure
+        // makes the next request read serve the fallback instead of retrying.
+        if (!isAbortShaped(error)) this.failedAt = Date.now()
+        throw error
+      })
       .finally(() => {
-        if (this.generation === gen) this.inflight = undefined
+        if (this.generation === gen && this.inflight === pending)
+          this.inflight = undefined
       })
     this.inflight = pending
     return pending
@@ -1030,13 +1061,153 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
     }
   }
 
+  /**
+   * The models for one request, bounded in real time. A fresh cache answers
+   * directly; a stale one answers from the last-known catalog while a refresh
+   * runs behind the same deadline; a cold cache waits within it. A read that
+   * expires abandons its refresh: the in-flight slot is released for the next
+   * call, and the abandoned attempt's late reply never publishes. When a fetch
+   * failed moments ago, the read serves the fallback instead of re-asking —
+   * the request already fell back, and explicit listing keeps its own retry.
+   * @param fetcher - performs the provider's model-list request.
+   * @param options - the request's time budget and the fresh-result hook.
+   * @returns the models, or `undefined` when nothing is known in time. Never throws.
+   */
+  async request(
+    fetcher: () => Promise<Model[]>,
+    options: {
+      /** Hard settle bound for the shared refresh, in milliseconds. */
+      timeoutMs: number
+      /** Called when a refresh published models during this read. */
+      onRefreshed?: (models: readonly Model[]) => void
+    },
+  ): Promise<readonly Model[] | undefined> {
+    await this.ensureSeeded()
+    const fresh = this.cached()
+    if (fresh !== undefined) return fresh
+    const known = this.entry?.models
+    if (
+      this.inflight === undefined &&
+      this.failedAt !== undefined &&
+      Date.now() - this.failedAt < REQUEST_FAILURE_BACKOFF_MS
+    )
+      return known
+    const shared = this.inflight ?? this.refresh(fetcher)
+    const bounded = this.bounded(shared, this.attemptSeq, options)
+    // A stale snapshot answers now; the bounded refresh serves the next read.
+    if (known !== undefined) {
+      void bounded
+      return known
+    }
+    return (await bounded) ?? undefined
+  }
+
+  /** Race one shared refresh against its deadline, abandoning it on expiry. */
+  private async bounded(
+    shared: Promise<Model[]>,
+    attempt: number,
+    options: {
+      timeoutMs: number
+      onRefreshed?: (models: readonly Model[]) => void
+    },
+  ): Promise<readonly Model[] | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expiry = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), options.timeoutMs)
+    })
+    try {
+      const outcome = await Promise.race([shared, expiry])
+      if (outcome === 'timeout') {
+        this.abandon(attempt)
+        return undefined
+      }
+      options.onRefreshed?.(outcome)
+      return outcome
+    } catch {
+      return undefined
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** Release the slot an expired read owned, keeping its late reply out. */
+  private abandon(attempt: number): void {
+    if (this.attemptSeq !== attempt) return
+    this.abandoned.add(attempt)
+    this.inflight = undefined
+  }
+
   /** Drop the cached catalog (e.g. after a 401 proved the credential changed). */
   invalidate(): void {
     this.generation += 1
     this.entry = undefined
     this.inflight = undefined
     this.seedDisabled = true
+    this.abandoned.clear()
+    this.failedAt = undefined
     void this.persistence?.clear().catch(() => undefined)
+  }
+}
+
+/** Whether a fetch stopped because it was cancelled or hit a deadline. */
+function isAbortShaped(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === 'AbortError' || error.name === 'TimeoutError')
+  )
+}
+
+/**
+ * Invalidation fences and generations for one provider's per-account
+ * catalogs. A fenced account's stored snapshot may not seed a cache: the
+ * store's clear may still be in flight, and an unopened cache must not
+ * resurrect the snapshot a 401 already discarded. The generation changes on
+ * every fence, so a refresh started under it cannot invalidate a newer login.
+ */
+export interface CatalogFence {
+  /** Whether a stored snapshot may seed a cache for this account. */
+  seeds(account: string): boolean
+  /** Fence one account: its stored snapshot may not seed a cache until it is opened. */
+  fence(account: string): void
+  /**
+   * Fence every account, including ones this provider has not opened yet. A
+   * provider-wide invalidation must not leave an unopened persisted catalog
+   * able to seed itself when it is first read.
+   */
+  fenceAll(): void
+  /** Mark the account's catalog as re-established by a fresh discovery. */
+  opened(account: string): void
+  /** A token that changes whenever the account is fenced. */
+  epoch(account: string): number
+}
+
+/** Build one provider's {@link CatalogFence}. */
+export function catalogFence(): CatalogFence {
+  const fenced = new Set<string>()
+  /** Accounts a provider-wide fence still lets seed, after a fresh discovery. */
+  const reopened = new Set<string>()
+  const epochs = new Map<string, number>()
+  let allEpoch = 0
+  const epochOf = (account: string): number =>
+    allEpoch * 1_000_003 + (epochs.get(account) ?? 0)
+  return {
+    seeds: (account) =>
+      allEpoch === 0 ? !fenced.has(account) : reopened.has(account),
+    fence(account) {
+      fenced.add(account)
+      reopened.delete(account)
+      epochs.set(account, (epochs.get(account) ?? 0) + 1)
+    },
+    fenceAll() {
+      allEpoch += 1
+      fenced.clear()
+      reopened.clear()
+    },
+    opened(account) {
+      fenced.delete(account)
+      if (allEpoch !== 0) reopened.add(account)
+    },
+    epoch: epochOf,
   }
 }
 
@@ -1084,7 +1255,7 @@ export function isDiscoveryAuthFailure(error: unknown): boolean {
  */
 export async function discoverOrRetryAuth<T>(
   session: (forceRefresh?: boolean) => Promise<unknown>,
-  catalog: ModelCatalogCache,
+  catalog: Pick<ModelCatalogCache, 'invalidate'>,
   run: () => Promise<T>,
 ): Promise<T> {
   try {

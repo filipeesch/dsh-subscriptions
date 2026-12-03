@@ -82,6 +82,7 @@ import type { CliVersion } from './providers/npm-cli-version.js'
 import { CodexClientVersionCache } from './providers/codex-client-version.js'
 import { CodexWebSearchProvider } from './providers/codex-search.js'
 import { PoolAdapter } from './providers/pool.js'
+import type { FamilyAssembly } from './providers/pool.js'
 import {
   AccountPreferencesAdapter,
   accountAllowsPool,
@@ -1275,6 +1276,10 @@ export function apply(ctx: Context, config: Config): void {
         }
         case 'claude': {
           const tokens = claudeTokens
+          // Quota selection runs before a turn's request; it must not join a
+          // CLI version discovery. The version only shapes the read's
+          // User-Agent, so the available one serves it; the quota data and its
+          // timeout are unchanged, and explicit Settings reads still await.
           return tokens === undefined
             ? undefined
             : async () =>
@@ -1282,7 +1287,7 @@ export function apply(ctx: Context, config: Config): void {
                   await tokens.session(account),
                   hostFetch,
                   AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS),
-                  () => claudeVersion.resolve(),
+                  () => Promise.resolve(claudeVersion.serve().version),
                 )
         }
         case 'grok': {
@@ -1314,7 +1319,9 @@ export function apply(ctx: Context, config: Config): void {
     }
     poolHealth = new PoolHealthRegistry()
     poolUsage = new PoolUsageTracker(fetcherFor)
-    const families = async (): Promise<Map<string, PoolDefinition>> => {
+    const families = async (
+      assembly?: FamilyAssembly,
+    ): Promise<Map<string, PoolDefinition>> => {
       const pools = new Map<string, PoolDefinition>()
       if (autoAccounts) {
         // Discover each account's catalog separately: a model only pools the
@@ -1323,24 +1330,63 @@ export function apply(ctx: Context, config: Config): void {
         const sources: Parameters<typeof buildAccountPools>[0] = {}
         await Promise.all(
           [...adapters].map(async ([provider, adapter]) => {
+            if (assembly !== undefined && provider !== assembly.provider) return
             try {
               const accounts = (
                 (await accountTokens.get(provider)?.list()) ?? []
               ).map((entry) => entry.key)
               if (accounts.length === 0) return
+              const settings = preferences.get(provider).accounts
+              const policyFor = (account: string) =>
+                settings && Object.hasOwn(settings, account)
+                  ? settings[account]
+                  : undefined
+              const knownAccounts = await Promise.all(
+                accounts.map(async (account) => ({
+                  account,
+                  known: await adapter.requestOwnModels?.(provider, account),
+                })),
+              )
+              const model = assembly?.model
+              // Skipping cold candidates must not erase the pool and let the
+              // direct fallback send without the pool's quota gate.
+              const hasKnownMember =
+                model !== undefined &&
+                knownAccounts.some(
+                  ({ account, known }) =>
+                    accountAllowsPool(policyFor(account), model) &&
+                    known?.some((entry) => entry.id === model) === true,
+                )
               const catalogs = (
                 await Promise.all(
-                  accounts.map(async (account) => {
-                    const models = await withTimeout(
-                      (signal) =>
-                        adapter.listOwnModels(provider, account, signal),
-                      POOL_USAGE_TIMEOUT_MS,
-                    )
-                    const settings = preferences.get(provider).accounts
-                    const policy =
-                      settings && Object.hasOwn(settings, account)
-                        ? settings[account]
-                        : undefined
+                  knownAccounts.map(async ({ account, known }) => {
+                    if (known === undefined && hasKnownMember) {
+                      // A cold account can only change this request's routing
+                      // while existing health and quota evidence still let it
+                      // serve. When they already exclude it, its catalog is
+                      // discovered behind the request instead of holding it.
+                      const matters =
+                        adapter.requestOwnModels === undefined ||
+                        assembly?.model === undefined ||
+                        assembly.coldAccountMatters === undefined ||
+                        (await assembly.coldAccountMatters(provider, account))
+                      if (!matters) {
+                        void withTimeout(
+                          (signal) =>
+                            adapter.listOwnModels(provider, account, signal),
+                          POOL_USAGE_TIMEOUT_MS,
+                        ).catch(() => undefined)
+                        return undefined
+                      }
+                    }
+                    const models =
+                      known ??
+                      (await withTimeout(
+                        (signal) =>
+                          adapter.listOwnModels(provider, account, signal),
+                        POOL_USAGE_TIMEOUT_MS,
+                      ))
+                    const policy = policyFor(account)
                     return models === undefined
                       ? undefined
                       : {

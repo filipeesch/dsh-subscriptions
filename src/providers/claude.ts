@@ -4,7 +4,7 @@
  * the Anthropic Messages API with the Claude Code identity headers.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import {
   EMPTY_RESPONSE_CODE,
   errorChain,
@@ -45,6 +45,7 @@ import {
   mapFetchFailure,
   mergeReasoning,
   ModelCatalogCache,
+  catalogFence,
   discoverAcrossAccounts,
   discoverOrRetryAuth,
   isDiscoveryAborted,
@@ -161,19 +162,38 @@ const CLAUDE_VERSION_PROBES: readonly (readonly [
       ]
     : [['claude', ['--version'], {}]]
 
-export function detectClaudeVersion(): string {
+/** Run one probe; the callback form keeps a hung CLI off the event loop. */
+function probeClaudeVersion(
+  command: string,
+  args: readonly string[],
+  options: { shell?: boolean },
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      [...args],
+      { timeout: 10_000, encoding: 'utf8', ...options },
+      (error, stdout) => {
+        if (error) reject(error)
+        else resolve(String(stdout))
+      },
+    )
+  })
+}
+
+/**
+ * Read the locally installed Claude Code version, or the bundled fallback
+ * when no usable CLI is found. Detection is asynchronous by construction:
+ * a request must never block on a probe.
+ */
+export async function detectClaudeVersion(): Promise<string> {
   let lastError: unknown
   for (const [command, args, options] of CLAUDE_VERSION_PROBES) {
     try {
-      const raw = execFileSync(command, [...args], {
-        timeout: 10_000,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        ...options,
-      })
+      const raw = await probeClaudeVersion(command, args, options)
       const match = raw.match(/(\d+\.\d+\.\d+)/)
-      if (match) return match[1]
-    } catch (error) {
+      if (match) return match[1]!
+    } catch (error: unknown) {
       lastError = error
     }
   }
@@ -188,17 +208,15 @@ export function detectClaudeVersion(): string {
 }
 
 /**
- * The lowest version to present: the local CLI or the bundled fallback,
- * whichever is newer. An outdated local install must not pin requests to a
- * version the endpoint already rejects for new models.
- * @param detect - local CLI probe (injectable for tests).
+ * The lowest version to present: the bundled fallback, raised to the local
+ * CLI's version when that one is newer. An outdated local install must not
+ * pin requests to a version the endpoint already rejects for new models.
+ * @param detected - the local CLI's version, when local detection ran.
  */
-export function claudeCliVersionFloor(
-  detect: () => string = detectClaudeVersion,
-): CliVersion {
-  const local = detect()
-  return compareVersions(local, CLAUDE_CLI_FALLBACK_VERSION) > 0
-    ? { version: local, source: 'local' }
+export function claudeCliVersionFloor(detected?: string): CliVersion {
+  return detected !== undefined &&
+    compareVersions(detected, CLAUDE_CLI_FALLBACK_VERSION) > 0
+    ? { version: detected, source: 'local' }
     : { version: CLAUDE_CLI_FALLBACK_VERSION, source: 'fallback' }
 }
 
@@ -213,7 +231,7 @@ export function claudeCliUserAgent(version: string): string {
 // npm-backed resolver is wired in.
 let localCliVersion: string | undefined
 async function localClaudeCliVersion(): Promise<string> {
-  localCliVersion ??= claudeCliVersionFloor().version
+  localCliVersion ??= claudeCliVersionFloor(await detectClaudeVersion()).version
   return localCliVersion
 }
 export const CLAUDE_BETA_FALLBACK = [
@@ -1034,6 +1052,8 @@ export interface ClaudeAdapterOptions {
   resolveAttachments?: () => AttachmentStore | undefined
   /** Durable catalog store seeding capability metadata across restarts. */
   catalogStore?: CatalogPersistence
+  /** Per-account catalog bound for request-time reads (defaults to {@link DISCOVERY_TIMEOUT_MS}). */
+  discoveryTimeoutMs?: number
   /**
    * Per-model default reasoning effort override (the Settings page's picker).
    * Returns the user-configured default for one model, or undefined to follow
@@ -1048,6 +1068,12 @@ export interface ClaudeAdapterOptions {
   contextWindowOf?: (model: string) => number | undefined
   /** Resolves the Claude Code version to present (npm-backed); absent means the local floor. */
   resolveCliVersion?: () => Promise<string>
+  /**
+   * The version generation presents right now, without waiting on discovery.
+   * Absent means the bundled fallback. A generation request never joins a
+   * lookup started by catalog, usage, or Settings work.
+   */
+  serveCliVersion?: () => string
   /** Cache breakpoint lifetime; absent means the API's five-minute default. */
   promptCacheTtl?: PromptCacheTtl
   /**
@@ -1136,10 +1162,21 @@ export class ClaudeAdapter extends LlmAdapter {
   private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
   /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
   private catalogOwner: string | undefined
+  /** Invalidation fences for non-default accounts: a fence holds eligibility back. */
+  private readonly fence = catalogFence()
+  /** Bumped on a full invalidation, so a stale refresh cannot touch a newer login. */
+  private catalogGeneration = 0
+  /** Per-account invalidation counter; combined with {@link catalogGeneration}. */
+  private readonly accountGenerations = new Map<string, number>()
 
   constructor(private readonly options: ClaudeAdapterOptions) {
     super()
     this.catalog = new ModelCatalogCache(options.catalogStore)
+  }
+
+  /** The bound one request may spend on catalog evidence. */
+  private requestDiscoveryMs(): number {
+    return this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS
   }
 
   private async fetchCatalog(
@@ -1154,10 +1191,104 @@ export class ClaudeAdapter extends LlmAdapter {
     )
   }
 
+  /** A token that changes when the account's catalog is invalidated. */
+  private epochOf(account: string): number {
+    return (
+      this.catalogGeneration * 1_000_003 +
+      (this.accountGenerations.get(account) ?? 0)
+    )
+  }
+
+  /**
+   * Background discovery for request-time reads. It reuses explicit listing's
+   * auth retry: a 401 forces one credential refresh, and a second rejection
+   * invalidates the snapshot — unless a newer login already fenced this
+   * generation.
+   */
+  private refreshCatalog(
+    account: string,
+    catalog: ModelCatalogCache,
+    epoch: number,
+  ): () => Promise<DiscoveredModel[]> {
+    const signal = AbortSignal.timeout(this.requestDiscoveryMs())
+    return () =>
+      discoverOrRetryAuth(
+        (force) => this.options.tokens.session(account, force),
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
+        () => this.fetchCatalog(account, signal),
+      )
+  }
+
+  /** Picker rows for discovered entries. */
+  private listed(
+    provider: string,
+    models: readonly DiscoveredModel[],
+  ): LlmModelInfo[] {
+    return models.map((model) => ({
+      provider,
+      id: model.id,
+      name: model.name,
+      inputModalities: CLAUDE_MODALITIES,
+    }))
+  }
+
+  /**
+   * The account's last usable catalog for one request, without waiting for a
+   * refresh. A stale snapshot answers while a bounded refresh runs; a cold
+   * cache stays within the request's discovery bound; `undefined` means
+   * nothing usable was known, so the caller runs its own bounded discovery.
+   */
+  async requestOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[] | undefined> {
+    if (!(await this.options.tokens.hasSession(account))) return undefined
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    await catalog.ready()
+    // Nothing usable sends the caller to its own bounded discovery instead of
+    // waiting here; with a snapshot, the bounded refresh runs behind it.
+    if (catalog.lastKnown() === undefined) return undefined
+    const epoch = this.epochOf(account)
+    const models = await catalog.request(
+      this.refreshCatalog(account, catalog, epoch),
+      {
+        timeoutMs: this.requestDiscoveryMs(),
+        onRefreshed: () => {
+          if (this.epochOf(account) === epoch) this.fence.opened(account)
+        },
+      },
+    )
+    return models === undefined ? undefined : this.listed(provider, models)
+  }
+
+  /** Request-path eligibility: the account's last usable catalog names the model. */
+  async confirmsOwnModel(
+    provider: string,
+    account: string,
+    model: string,
+  ): Promise<boolean> {
+    const models = await this.requestOwnModels(provider, account)
+    return models?.some((entry) => entry.id === model) ?? false
+  }
+
   /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
   clearAccountCatalog(account?: string): void {
-    if (account === undefined) this.accountCatalogs.clear()
-    else this.accountCatalogs.delete(account)
+    if (account === undefined) {
+      this.accountCatalogs.clear()
+      this.catalogGeneration += 1
+      // Unopened secondary caches must not seed from snapshots this reset
+      // cleared (the store write may still be in flight).
+      this.fence.fenceAll()
+    } else {
+      this.accountCatalogs.delete(account)
+      this.accountGenerations.set(account, this.epochOf(account) + 1)
+      this.fence.fence(account)
+    }
     if (
       account === undefined ||
       this.catalogOwner === account ||
@@ -1192,15 +1323,25 @@ export class ClaudeAdapter extends LlmAdapter {
     account?: string,
   ): Promise<DiscoveredModel | undefined> {
     if (!this.options.discovery) return undefined
-    // A named account is looked up alone: its window must not be borrowed
-    // from another account's catalog.
+    // A named account is looked up alone: its window and capabilities must not
+    // be borrowed from another account's catalog, and its cold read must not
+    // wait on an unrelated account.
     const accounts =
       account === undefined
         ? (await this.options.tokens.list()).map((entry) => entry.key)
         : [account]
     return discoverAcrossAccounts(accounts, async (account) => {
       const catalog = await this.catalogFor(account)
-      const models = await catalog.resolve(() => this.fetchCatalog(account))
+      const epoch = this.epochOf(account)
+      const models = await catalog.request(
+        this.refreshCatalog(account, catalog, epoch),
+        {
+          timeoutMs: this.requestDiscoveryMs(),
+          onRefreshed: () => {
+            if (this.epochOf(account) === epoch) this.fence.opened(account)
+          },
+        },
+      )
       return models?.find((entry) => entry.id === model)
     })
   }
@@ -1264,18 +1405,21 @@ export class ClaudeAdapter extends LlmAdapter {
     }
     if (!this.options.discovery) return this.staticModels(provider)
     const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
     try {
       const models = await discoverOrRetryAuth(
         (force) => this.options.tokens.session(account, force),
-        catalog,
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
         () => catalog.get(() => this.fetchCatalog(account, signal)),
       )
-      return models.map((model) => ({
-        provider,
-        id: model.id,
-        name: model.name,
-        inputModalities: CLAUDE_MODALITIES,
-      }))
+      // Only a result owned by the current generation may reopen the fence:
+      // a listing that began before an invalidation cannot restore eligibility.
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
+      return this.listed(provider, models)
     } catch (error: unknown) {
       if (isDiscoveryAborted(error, signal)) throw error
       if (isMissingOrInvalidCredential(error)) return []
@@ -1380,10 +1524,20 @@ export class ClaudeAdapter extends LlmAdapter {
     )
     try {
       let session = await this.options.tokens.session(account)
-      let response = await this.request(options, session, watchdog.signal)
+      let response = await this.request(
+        options,
+        session,
+        watchdog.signal,
+        account,
+      )
       if (response.status === 401) {
         session = await this.options.tokens.session(account, true)
-        response = await this.request(options, session, watchdog.signal)
+        response = await this.request(
+          options,
+          session,
+          watchdog.signal,
+          account,
+        )
       }
       if (!response.ok) {
         throw await httpLlmError(response, 'claude API', {
@@ -1437,6 +1591,7 @@ export class ClaudeAdapter extends LlmAdapter {
     options: GenerateOptions,
     session: ClaudeSession,
     signal: AbortSignal,
+    account?: string,
   ): Promise<Response> {
     const messages = await resolveImages(
       options.messages,
@@ -1459,7 +1614,9 @@ export class ClaudeAdapter extends LlmAdapter {
         )
       }
     }
-    const disc = await this.discovered(options.model)
+    // The selected account's own metadata: another account's catalog must not
+    // shape this request, nor delay it while its cold lookup settles.
+    const disc = await this.discovered(options.model, account)
     const maxTokens =
       options.maxTokens ??
       claudeMaxTokens(
@@ -1483,9 +1640,8 @@ export class ClaudeAdapter extends LlmAdapter {
       effort,
       cacheTtl,
     )
-    const cliVersion = await (
-      this.options.resolveCliVersion ?? localClaudeCliVersion
-    )()
+    const cliVersion =
+      this.options.serveCliVersion?.() ?? CLAUDE_CLI_FALLBACK_VERSION
     return hostFetch(CLAUDE_API_URL, {
       method: 'POST',
       headers: {
