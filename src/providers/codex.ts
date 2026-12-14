@@ -783,6 +783,7 @@ export interface CodexAdapterOptions {
   speedFor?: (
     sessionId: string | undefined,
     model: string,
+    account?: string,
   ) => Promise<boolean> | boolean
 }
 
@@ -1435,12 +1436,25 @@ export class CodexAdapter extends LlmAdapter {
       this.options.streamIdleTimeoutMs,
     )
     try {
-      let session = await this.options.tokens.session(account)
-      let response = await this.request(options, session, watchdog.signal)
+      // Resolve the serving account before the request: the fast tier is a
+      // capability of that account's catalog, not of the account union.
+      const serving = account ?? (await this.options.tokens.defaultAccount())
+      let session = await this.options.tokens.session(serving)
+      let response = await this.request(
+        options,
+        serving,
+        session,
+        watchdog.signal,
+      )
       if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token.
-        session = await this.options.tokens.session(account, true)
-        response = await this.request(options, session, watchdog.signal)
+        session = await this.options.tokens.session(serving, true)
+        response = await this.request(
+          options,
+          serving,
+          session,
+          watchdog.signal,
+        )
       }
       if (!response.ok) {
         throw await httpLlmError(response, 'codex API', {
@@ -1468,6 +1482,7 @@ export class CodexAdapter extends LlmAdapter {
 
   private async request(
     options: GenerateOptions,
+    account: string | undefined,
     session: CodexSession,
     signal: AbortSignal,
   ): Promise<Response> {
@@ -1478,7 +1493,7 @@ export class CodexAdapter extends LlmAdapter {
     )
     const fast =
       this.options.speedFor !== undefined &&
-      (await this.options.speedFor(options.sessionId, options.model))
+      (await this.options.speedFor(options.sessionId, options.model, account))
     const body = codexRequestBody(
       options,
       toResponsesInput(messages, options.system),

@@ -3,7 +3,11 @@
     {
       "id": "overview",
       "label": "Overview",
-      "screens": ["subscriptions"]
+      "screens": [
+        "subscriptions",
+        "subscriptions-accounts",
+        "composer-model-picker"
+      ]
     },
     {
       "id": "first-provider-flow",
@@ -61,8 +65,16 @@
   ],
   "screens": {
     "subscriptions": {
-      "summary": "Configured providers start collapsed. Expand one to see its existing account, usage, and settings controls.",
-      "details": "The default view has fictitious Codex and Kimi Code connections. Quota display preferences have a tinted section above the bordered list of configured providers. The provider-list branches show empty, loading, and failed status checks."
+      "summary": "An OAuth-session provider shows one visible row per account; expanding one reveals its identity, Manage, usage, and sign-out.",
+      "details": "The default view has fictitious Codex and Kimi Code connections. Quota display preferences have a tinted section above the bordered list of configured providers. Provider-wide model and tool settings sit in the provider settings disclosure. The provider-list branches show empty, loading, and failed status checks."
+    },
+    "subscriptions-accounts": {
+      "summary": "Two Claude accounts: each account row expands to its own usage, and Manage edits one account at a time.",
+      "details": "Rows are visible on load and collapsed by default. Each Manage dialog has its own name, picker models, and pool section, with nothing written until saved. The variants show one-account, loading, read-failed, and catalog-unavailable states. There is no default-account marker or default-first ordering in the interface."
+    },
+    "composer-model-picker": {
+      "summary": "The composer picker with two Claude accounts as two separate groups and no merged group.",
+      "details": "Each group is titled with the provider and the account name or e-mail, and lists only that account's models. A second variant shows an account with no picker group omitted; the one-account variant keeps the provider name alone."
     },
     "add-provider": {
       "summary": "One compact provider selector and one form below it.",
@@ -101,6 +113,42 @@
     }
   },
   "situations": [
+    {
+      "id": "claude-work-open",
+      "label": "Work account expanded",
+      "parent": "subscriptions-accounts",
+      "target": {
+        "screen": "subscriptions-accounts",
+        "state": "work-open"
+      }
+    },
+    {
+      "id": "claude-manage-work",
+      "label": "Manage Work account",
+      "parent": "subscriptions-accounts",
+      "target": {
+        "screen": "subscriptions-accounts",
+        "state": "manage-work"
+      }
+    },
+    {
+      "id": "claude-manage-work-pool",
+      "label": "Manage Work pool section",
+      "parent": "subscriptions-accounts",
+      "target": {
+        "screen": "subscriptions-accounts",
+        "state": "manage-work-pool"
+      }
+    },
+    {
+      "id": "claude-provider-settings",
+      "label": "Provider settings expanded",
+      "parent": "subscriptions-accounts",
+      "target": {
+        "screen": "subscriptions-accounts",
+        "state": "provider-settings-open"
+      }
+    },
     {
       "id": "quota-pref-settings",
       "label": "Quota preferences expanded",

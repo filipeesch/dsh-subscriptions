@@ -101,6 +101,7 @@ import { PoolAdapter } from '../providers/pool.js'
 import {
   accountModelId,
   parseAccountModelId,
+  readAccountRouteId,
 } from '../providers/account-preferences.js'
 import type {
   Config,
@@ -152,6 +153,8 @@ export interface RpcDeps {
   preferences: ProviderSettingsStore
   adapters: Map<ProviderId, AccountAwareAdapter>
   handles: Map<string, AdapterRegistrationHandle>
+  /** Recompute and re-announce providers' account-group route sets. */
+  refreshRoutes: (only?: ProviderId) => void
   accountTokens: Map<ProviderId, AccountTokenManager<StoredSession>>
   fullCatalogs: Map<
     ProviderId,
@@ -216,7 +219,7 @@ export function assembleRpc(deps: RpcDeps): void {
     providers,
     preferences,
     adapters,
-    handles,
+    refreshRoutes,
     accountTokens,
     fullCatalogs,
     codexAdapter,
@@ -261,18 +264,26 @@ export function assembleRpc(deps: RpcDeps): void {
   const speed: SpeedController = {
     async speed(sessionId, model) {
       const fastModels = (await codexAdapter?.fastCapableModels()) ?? []
-      const accountPreferences = preferences.get('codex').accounts
-      for (const { key } of (await codexTokens?.list()) ?? []) {
-        if (
-          !accountPreferences ||
-          !Object.hasOwn(accountPreferences, key) ||
-          accountPreferences[key].independentEntry !== true
-        )
-          continue
-        for (const model of [...fastModels]) {
-          if (parseAccountModelId(model)) continue
-          if (await codexAdapter?.supportsFastTier(model, key))
-            fastModels.push(accountModelId(key, model))
+      const accounts = (await codexTokens?.list()) ?? []
+      // One account keeps saved independent-entry ids in the picker, so its
+      // account-scoped fast ids stay offered. With two or more accounts each
+      // group lists plain model ids and the fast list covers every account;
+      // the speed contract carries no route, so a model any account serves
+      // fast is offered fast on every group (see the change design notes).
+      if (accounts.length <= 1) {
+        const accountPreferences = preferences.get('codex').accounts
+        for (const { key } of accounts) {
+          if (
+            !accountPreferences ||
+            !Object.hasOwn(accountPreferences, key) ||
+            accountPreferences[key].independentEntry !== true
+          )
+            continue
+          for (const model of [...fastModels]) {
+            if (parseAccountModelId(model)) continue
+            if (await codexAdapter?.supportsFastTier(model, key))
+              fastModels.push(accountModelId(key, model))
+          }
         }
       }
       return {
@@ -310,20 +321,42 @@ export function assembleRpc(deps: RpcDeps): void {
         // reasoning replay, but bypass every account's discovery cache.
         for (const adapter of adapters.values()) adapter.clearAccountCatalog()
         poolAdapter?.invalidate()
-        for (const [route, handle] of handles) handle.replace([route])
+        refreshRoutes()
       }
-      const visible = new Set(
-        (await ctx.llm.listProviders()).map((provider) => provider.id),
-      )
+      // Each account group is its own route, and a model only the non-default
+      // account serves is listed nowhere else, so the union of every route of
+      // the provider feeds the editor's rows. The rows stay keyed by the bare
+      // provider: default effort is a per-model setting.
+      const routesByProvider = new Map<string, string[]>()
+      for (const { id } of await ctx.llm.listProviders()) {
+        const base = readAccountRouteId(id)?.provider ?? id
+        routesByProvider.set(base, [...(routesByProvider.get(base) ?? []), id])
+      }
       const catalog: ModelDefaultsCatalog[] = []
       for (const provider of PROVIDER_IDS) {
-        if (!visible.has(provider)) continue
-        let models: readonly { id: string; name: string }[]
-        try {
-          models = await ctx.llm.listModels(provider)
-        } catch {
-          continue // provider unregistered or catalog unavailable; leave it out
+        const providerRoutes = routesByProvider.get(provider)
+        if (providerRoutes === undefined) continue
+        const models = new Map<
+          string,
+          { id: string; name: string; route: string }
+        >()
+        let listed = false
+        for (const route of providerRoutes) {
+          try {
+            for (const model of await ctx.llm.listModels(route)) {
+              if (!models.has(model.id))
+                models.set(model.id, {
+                  id: model.id,
+                  name: model.name,
+                  route,
+                })
+            }
+            listed = true
+          } catch {
+            // One route's failed catalog leaves the others' rows listed.
+          }
         }
+        if (!listed) continue // provider unregistered or catalog unavailable
         // Configured tier rows resolve through the pool, which intersects its
         // members' own capabilities and never consults defaultEffortOf for the
         // tier id — an override on one would save cleanly and do nothing. Leave
@@ -338,11 +371,11 @@ export function assembleRpc(deps: RpcDeps): void {
           // case is the pre-existing behaviour, not a missing card.
         }
         const views: ModelDefaultView[] = []
-        for (const model of models) {
+        for (const model of models.values()) {
           if (tierIds.has(model.id) || parseAccountModelId(model.id)) continue
           let info: LlmResolvedModelInfo | undefined
           try {
-            info = await ctx.llm.resolveModelInfo(provider, model.id)
+            info = await ctx.llm.resolveModelInfo(model.route, model.id)
           } catch {
             continue // one broken entry must not hide the rest
           }
@@ -373,11 +406,28 @@ export function assembleRpc(deps: RpcDeps): void {
       // silently saving something unusable.
       if (effort !== undefined) {
         let info: LlmResolvedModelInfo | undefined
+        // A model only a non-default account's group lists resolves through
+        // that account's route, not the bare provider route.
+        const routes: string[] = [provider]
         try {
-          info = await ctx.llm.resolveModelInfo(provider, model)
+          for (const entry of await ctx.llm.listProviders()) {
+            if (
+              readAccountRouteId(entry.id)?.provider === provider &&
+              !routes.includes(entry.id)
+            )
+              routes.push(entry.id)
+          }
         } catch {
-          // Fall through when the catalog is unavailable: rejecting the save
-          // here would make every write fail during an outage.
+          // Fall through to the bare route when the route list is unavailable.
+        }
+        for (const route of routes) {
+          try {
+            info = await ctx.llm.resolveModelInfo(route, model)
+            if (info !== undefined) break
+          } catch {
+            // Fall through when the catalog is unavailable: rejecting the save
+            // here would make every write fail during an outage.
+          }
         }
         const offered = info?.reasoning?.efforts ?? []
         if (
@@ -390,9 +440,9 @@ export function assembleRpc(deps: RpcDeps): void {
         }
       }
       await setDefaultEffort(provider, model, effort)
-      // Re-announce the route so the model picker re-queries `listModels` and
-      // reflects the new default immediately (same path as auth changes).
-      handles.get(provider)?.replace([provider])
+      // Re-announce the provider's account groups so the model picker
+      // re-queries `listModels` and reflects the new default immediately.
+      refreshRoutes(provider)
     },
   }
   let resolveExternalCredential:
@@ -787,6 +837,23 @@ export function assembleRpc(deps: RpcDeps): void {
     modelDefaults,
     providerSettings: {
       visibleModels: (provider) => preferences.get(provider).visibleModels,
+      accountStatus: (provider) => {
+        const accounts = preferences.get(provider).accounts ?? {}
+        return Object.fromEntries(
+          Object.entries(accounts).map(([key, account]) => [
+            key,
+            {
+              ...(account.alias === undefined ? {} : { alias: account.alias }),
+              // Absent means every model, [] means none: only the empty
+              // selection drops the account's group.
+              groupListed: account.entryModels?.length !== 0,
+              ...(account.entryModels === undefined
+                ? {}
+                : { entryCount: account.entryModels.length }),
+            },
+          ]),
+        )
+      },
       async get(provider, force) {
         await loadModelDefaults()
         const adapter = adapters.get(provider)
@@ -797,7 +864,7 @@ export function assembleRpc(deps: RpcDeps): void {
           if (provider === 'claude') claudeVersion.invalidate()
           adapter.clearAccountCatalog()
           poolAdapter?.invalidate()
-          handles.get(provider)?.replace([provider])
+          refreshRoutes(provider)
         }
         const models = await fullCatalogs.get(provider)!(provider)
         // Enumerate each account once, with the same bounds used by pool discovery.
@@ -911,7 +978,7 @@ export function assembleRpc(deps: RpcDeps): void {
         }
         await preferences.set(provider, validated)
         poolAdapter?.invalidate()
-        for (const [route, handle] of handles) handle.replace([route])
+        refreshRoutes()
       },
     },
     externalUsage,

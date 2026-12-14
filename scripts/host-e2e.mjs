@@ -802,6 +802,7 @@ async function checkSettingsSection(cdp) {
     const text = scope.textContent ?? ''
     const headers = [...scope.querySelectorAll('button[aria-expanded]')]
       .map(button => (button.textContent ?? '').trim())
+    const oauthNames = ['Codex (ChatGPT)', 'Claude', 'Grok (X Premium)', 'GitHub Copilot', 'Google Antigravity']
     const wanted = [
       ${JSON.stringify(t.rosterTitle)},
       ${JSON.stringify(t.rosterAdd)},
@@ -819,13 +820,21 @@ async function checkSettingsSection(cdp) {
     ]
     const unwanted = ['MiniMax CN', ${JSON.stringify(t.rosterEmptyTitle)}]
     // Row cardinality comes from the disclosure headers themselves: a provider
-    // name elsewhere in the outlet is not a row.
+    // name elsewhere in the outlet is not a row. An OAuth-session provider
+    // shows one visible account row plus its provider-wide settings disclosure;
+    // a key, Cursor, or Ollama provider stays one disclosure row.
     const expectedRows = ['Codex (ChatGPT)', 'Claude', 'Grok (X Premium)', 'GitHub Copilot', 'Google Antigravity', 'Cursor', 'Ollama', 'OpenCode Go', 'Kimi Code', 'MiniMax']
+    const settingsLabel = ${JSON.stringify(t.providerSettingsSummary.replace('{provider}', '__NAME__'))}
     const rowProblems = expectedRows
       .filter((name) => !headers.some((line) => line.startsWith(name + ' · ')))
       .map((name) => 'no row for ' + name)
-    if (headers.length !== expectedRows.length)
-      rowProblems.push(headers.length + ' rows, expected ' + expectedRows.length)
+    for (const name of oauthNames) {
+      if (!headers.includes(settingsLabel.replace('__NAME__', name)))
+        rowProblems.push('no provider settings for ' + name)
+    }
+    const expectedHeaderCount = expectedRows.length + oauthNames.length
+    if (headers.length !== expectedHeaderCount)
+      rowProblems.push(headers.length + ' headers, expected ' + expectedHeaderCount)
     return {
       missing: wanted.filter(line => !text.includes(line)).concat(rowProblems),
       unexpected: unwanted.filter(line => text.includes(line)),
@@ -870,27 +879,32 @@ async function checkSettingsSection(cdp) {
   if (!minimaxRow)
     throw new ProductFailure('MiniMax roster row missing before screenshot')
   await captureNamedScreenshot(cdp, 'settings-minimax')
-  // The Claude row carries the read-only banked-reset disclosure inside its
-  // expanded body. Expand the row, then that disclosure, so its summary and
-  // per-grant rows are captured rather than left collapsed.
+  // The Claude account row carries the read-only banked-reset disclosure
+  // inside its expanded body. Expand the account row, then that disclosure, so
+  // its summary and per-grant rows are captured rather than left collapsed.
   const claudeRow = await cdp.evaluate(`(() => {
     const scope = document.querySelector(${JSON.stringify(outlet)})
-    const name = [...scope.querySelectorAll('span')].find(span => span.textContent === 'Claude')
-    const header = name?.closest('button')
+    const header = [...scope.querySelectorAll('button[aria-expanded]')]
+      .find(button => (button.textContent ?? '').trim().startsWith('Claude · '))
     if (!header) return false
     if (header.getAttribute('aria-expanded') !== 'true') header.click()
-    return true
+    return header.getAttribute('aria-controls') ?? false
   })()`)
   if (!claudeRow)
-    throw new ProductFailure('Claude roster row missing before screenshot')
-  await delay(400)
-  const claudeResets = await cdp.evaluate(`(() => {
-    const region = document.querySelector('#dsh-roster-region-claude')
-    if (!region) return false
-    for (const details of region.querySelectorAll('details')) if (!details.open) details.querySelector('summary')?.click()
-    region.scrollIntoView({ block: 'center' })
-    return true
-  })()`)
+    throw new ProductFailure('Claude account row missing before screenshot')
+  const claudeResets = await waitFor(
+    cdp,
+    `(() => {
+      const region = document.getElementById(${JSON.stringify(claudeRow)})
+      if (!region) return false
+      const details = [...region.querySelectorAll('details')]
+      if (details.length === 0) return false
+      for (const entry of details) if (!entry.open) entry.querySelector('summary')?.click()
+      region.scrollIntoView({ block: 'center' })
+      return true
+    })()`,
+    10_000,
+  )
   if (!claudeResets)
     throw new ProductFailure('the Claude row did not expand to its controls')
   await delay(300)

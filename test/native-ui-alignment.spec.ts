@@ -178,7 +178,7 @@ test('restyle leaves the ten-second rotation and meter observation plumbing inta
   const detail = source('OAuthProviderDetail.tsx')
   assert.match(
     detail,
-    /<UsageWindowRow\b[\s\S]*?observedAt=\{props\.observedAt\[usageKey\]\}\s+stale=\{\s*usageError !== undefined \|\| usage\.stale === true\s*\}/,
+    /<UsageWindowRow\b[\s\S]*?observedAt=\{props\.observedAt\}\s+stale=\{\s*props\.usageError !== undefined \|\| usage\?\.stale === true\s*\}/,
   )
   const row = source('UsageWindowRow.tsx')
   assert.match(

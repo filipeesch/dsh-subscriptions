@@ -11,16 +11,17 @@ reported quota in **Settings → Subscriptions**.
 ## What it adds
 
 - **A roster of what you use, and one place to add more:** **Settings →
-  Subscriptions** lists only the providers this installation is configured for,
-  one collapsed row each, stating the provider and its connection as text — the
-  number of connected accounts, an API key, a local address, or that the
-  provider needs attention because a saved credential cannot be used. Expanding
-  a row reveals the controls that provider's card carried: its accounts, usage
-  windows, credential field, model settings, and connection settings. **+ Add
-  provider** opens one form — choose a provider, fill in that provider's own
-  fields, and confirm once — and a confirmed provider joins the roster as one
-  collapsed row. Cancel writes nothing. A status check that fails keeps the last
-  known rows and offers Retry instead of reading as "no providers configured".
+  Subscriptions** lists only the providers this installation is configured for.
+  An OAuth-session provider shows one visible row per connected account — name,
+  plan, and whether its model-picker group is listed — and each row expands to
+  its identity, Manage, usage windows with Refresh, and sign-out. Adding an
+  account and the provider-wide model and cache settings sit in the provider's
+  header and settings disclosure. A key, Cursor, or Ollama provider stays one
+  collapsed row stating its API key, local address, or that it needs attention.
+  **+ Add provider** opens one form — choose a provider, fill in that provider's
+  own fields, and confirm once. Cancel writes nothing. A status check that fails
+  keeps the last known rows and offers Retry instead of reading as "no providers
+  configured".
 - **Five subscription model sources:** Connect ChatGPT/Codex, Claude, Grok,
   GitHub Copilot, or Google Antigravity and choose their models in DSH's picker.
   These routes use account sign-in, without provider API keys.
@@ -57,10 +58,12 @@ reported quota in **Settings → Subscriptions**.
   per-model usage counts. See the
   [key-route note](.agents/notes/implemented/provider/2026-10-10-ollama-cloud-key-route.md).
 - **Account and model control:** Refresh catalogs and choose visible models. For
-  Codex, Claude, Grok, Copilot, and Antigravity, manage multiple accounts and
-  same-provider pools. Pools can use available quota to select an account and
-  fail over before a reply starts. See
-  [account management](docs/account-management.md).
+  Codex, Claude, Grok, Copilot, and Antigravity, manage multiple accounts. With
+  two or more accounts of one provider, the model picker lists one group per
+  account, titled "Provider · name" and sending only through that account; with
+  one account the group keeps the provider name. Configured same-provider pools
+  (families and tiers) can still use available quota to fail over before a reply
+  starts. See [account management](docs/account-management.md).
 - **Quota while you work:** See reported usage windows and reset times on each
   provider's row in Settings and in an optional session-footer pill. The same
   view reads OpenCode Go and Kimi Code usage through keys already configured in
@@ -87,15 +90,20 @@ shows the page itself without the host's settings chrome.
 
 Per-provider quota windows, account controls, and the status-bar display
 preference live in **Settings → Subscriptions**. Only configured providers are
-listed, one collapsed row each; expand a row for that provider's accounts,
-usage, and connection controls, or use **+ Add provider** to configure another.
-Quota display preferences sit in their own disclosure above the list.
+listed. An OAuth-session provider shows one visible account row per connected
+account; each expands to its identity, Manage, usage, and sign-out, while the
+provider header carries **Add account** and its provider-wide model and cache
+settings. Key, Cursor, and Ollama providers stay one collapsed row. Use **+ Add
+provider** to configure another; quota display preferences sit in their own
+disclosure above the list.
 
 ![Subscriptions settings page](docs/images/subscriptions.png)
 
 ### Model selection
 
-Logged-in providers join the session model picker with their live catalogs.
+Logged-in providers join the session model picker with their live catalogs. With
+two or more accounts of one OAuth-session provider, each account is its own
+group, titled "Provider · name" (or the e-mail until a name is set).
 
 ![Model picker with subscription models](docs/images/model-picker.png)
 
@@ -112,11 +120,14 @@ across restarts.
 
 ![Speed toggle with the Standard/Fast menu open](docs/images/speed-toggle.png)
 
-**Settings → Subscriptions → provider → Manage** edits account aliases, pool
-participation, model allowlists, and the per-model effort, subagent speed,
-context, and tool settings. A context value only lowers the window a session
-plans against, never above what the provider advertises; Codex and Claude
-support it, and it does not enlarge the API's capacity.
+**Settings → Subscriptions → provider → account → Manage** edits one account's
+name, the models its picker group lists, and its pool participation and pool
+model allowlist; nothing is written until Save, and other accounts stay as they
+were. The provider's own **Provider settings** disclosure edits model visibility
+and the per-model effort, subagent speed, context, and tool settings, plus the
+Claude prompt-cache TTL. A context value only lowers the window a session plans
+against, never above what the provider advertises; Codex and Claude support it,
+and it does not enlarge the API's capacity.
 
 For Codex, **Subagent default speed** applies to subsequent subagent requests
 using that model, regardless of the parent model. An explicit Speed choice in

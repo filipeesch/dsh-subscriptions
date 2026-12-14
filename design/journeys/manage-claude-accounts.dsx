@@ -1,0 +1,15 @@
+<Journey id="manage-claude-accounts" start="subscriptions-accounts" breakpoint="mobile">
+  <ExpectVisible target="claude-work" visible={true} />
+  <ExpectVisible target="claude-personal" visible={true} />
+  <ExpectVisible target="claude-work-detail" visible={false} />
+  <Tap target="claude-work" />
+  <ExpectVisible target="claude-work-detail" visible={true} />
+  <Tap target="claude-work-manage" />
+  <ExpectVisible target="claude-work-manager" visible={true} />
+  <Type target="claude-work-name" value="Trabalho" />
+  <ExpectValue target="claude-work-name" value="Trabalho" />
+  <Tap target="claude-work-pool" />
+  <ExpectVisible target="claude-work-pool-options" visible={true} />
+  <Tap target="claude-work-cancel" />
+  <ExpectVisible target="claude-work-manager" visible={false} />
+</Journey>

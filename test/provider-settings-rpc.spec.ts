@@ -17,7 +17,7 @@ import {
 } from '../src/providers/claude.js'
 import { CLAUDE_CLI_VERSION_URL } from '../src/providers/claude-cli-version.js'
 import { CODEX_VERSION_URL } from '../src/providers/codex-client-version.js'
-import { saveAccountSession } from '../src/auth/store.js'
+import { authFilePath, saveAccountSession } from '../src/auth/store.js'
 import * as plugin from '../src/index.js'
 import { createFakeConnection } from './fake-connection.js'
 
@@ -497,6 +497,117 @@ test('Antigravity registers the real multi-account adapter with provider setting
       false,
     )
   } finally {
+    await runtime.dispose()
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('status reports each account alias and picker group without model discovery', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'status-preferences-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const ctx = new Context()
+  ctx.provide('llm', {
+    registerAdapter: () => Object.assign(() => {}, { replace: () => {} }),
+  })
+  const connection = createFakeConnection()
+  ctx.provide('connection', connection.connection)
+  const originalFetch = globalThis.fetch
+  const requested: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    requested.push(url)
+    if (url === CODEX_VERSION_URL)
+      return new Response(JSON.stringify({ version: '9.9.9' }), {
+        status: 200,
+      })
+    throw new Error(`unexpected outbound request to ${url}`)
+  }) as typeof globalThis.fetch
+  const runtime = ctx.plugin(plugin, {
+    providers: ['codex'],
+    pool: { enabled: false },
+    models: {
+      codex: [{ id: 'm1', name: 'Model 1', inputModalities: ['text'] }],
+    },
+  })
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    if (!connection.registered()) await runtime
+    assert.ok(authFilePath().startsWith(home))
+    const first = await saveAccountSession('codex', 'first', {
+      accessToken: 'token-first',
+      refreshToken: 'refresh-first',
+      expiresAt: Date.now() + 3_600_000,
+      accountId: 'acc_first',
+      idToken: '',
+    })
+    const second = await saveAccountSession('codex', 'second', {
+      accessToken: 'token-second',
+      refreshToken: 'refresh-second',
+      expiresAt: Date.now() + 3_600_000,
+      accountId: 'acc_second',
+      idToken: '',
+    })
+    const call = (endpoint: string, payload: unknown) =>
+      connection.handler(endpoint, payload, new AbortController().signal)
+    assert.equal(
+      (
+        await call('setProviderSettings', {
+          provider: 'codex',
+          settings: {
+            accounts: {
+              [first]: { alias: 'Work', entryModels: ['m1', 'm2'] },
+              [second]: { entryModels: [] },
+            },
+          },
+        })
+      ).ok,
+      true,
+    )
+    const result = await call('status', {})
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    const accounts = (
+      result.value as {
+        providers: Record<
+          string,
+          {
+            accounts: {
+              key: string
+              alias?: string
+              groupListed?: boolean
+              entryCount?: number
+            }[]
+          }
+        >
+      }
+    ).providers.codex.accounts
+    assert.deepEqual(
+      accounts.map((account) => ({
+        key: account.key,
+        alias: account.alias,
+        groupListed: account.groupListed,
+        entryCount: account.entryCount,
+      })),
+      [
+        { key: first, alias: 'Work', groupListed: true, entryCount: 2 },
+        {
+          key: second,
+          alias: undefined,
+          groupListed: false,
+          entryCount: 0,
+        },
+      ],
+    )
+    assert.deepEqual(
+      requested.filter((url) => url !== CODEX_VERSION_URL),
+      [],
+      'a status read started no model discovery',
+    )
+  } finally {
+    globalThis.fetch = originalFetch
     await runtime.dispose()
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous

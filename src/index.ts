@@ -50,7 +50,6 @@ import {
   deleteAccountSession,
   listAccounts,
   saveAccountSession,
-  setDefaultAccount,
   PROVIDER_IDS,
 } from './auth/store.js'
 import type {
@@ -84,7 +83,7 @@ import { CodexWebSearchProvider } from './providers/codex-search.js'
 import { PoolAdapter } from './providers/pool.js'
 import type { FamilyAssembly } from './providers/pool.js'
 import {
-  AccountPreferencesAdapter,
+  AccountGroupsAdapter,
   accountAllowsPool,
   parseAccountModelId,
 } from './providers/account-preferences.js'
@@ -1019,11 +1018,6 @@ export class SubscriptionsAuthController implements AuthController {
     this.lastError.delete(provider)
     this.onAuthChanged(provider, account)
   }
-
-  async setDefault(provider: ProviderId, account: string): Promise<void> {
-    await setDefaultAccount(provider, account)
-    this.onAuthChanged(provider, account)
-  }
 }
 
 export { presentedVersion } from './rpc/registration.js'
@@ -1180,6 +1174,37 @@ export function apply(ctx: Context, config: Config): void {
   // route (`replace` fires `llm/adapters-updated`), which makes the web model
   // picker re-query `listModels` and show/hide the provider.
   const handles = new Map<string, AdapterRegistrationHandle>()
+  // The account-group adapter per provider, whose route set follows the
+  // accounts; a sequence number keeps the latest computation the one announced.
+  const routeAdapters = new Map<ProviderId, AccountGroupsAdapter>()
+  const routeSeq = new Map<ProviderId, number>()
+  const refreshRoutes = (only?: ProviderId, initial = false): void => {
+    for (const [provider, adapter] of routeAdapters) {
+      if (only !== undefined && provider !== only) continue
+      const seq = (routeSeq.get(provider) ?? 0) + 1
+      routeSeq.set(provider, seq)
+      void adapter
+        .refreshRoutes()
+        .then((routes) => {
+          if (routeSeq.get(provider) !== seq) return
+          const handle = handles.get(provider)
+          if (handle === undefined) return
+          // The initial registration already announced the bare route; an
+          // unchanged single route needs no second announcement at startup.
+          // Two accounts sharing only the bare route still need their titles
+          // refreshed, so skip only when the adapter has at most one account.
+          if (
+            initial &&
+            routes.length === 1 &&
+            routes[0] === provider &&
+            adapter.accountCount() <= 1
+          )
+            return
+          handle.replace(routes)
+        })
+        .catch(() => undefined)
+    }
+  }
   // The constructed adapters, for the pool route to fail over between.
   const adapters = new Map<ProviderId, AccountAwareAdapter>()
   // Per-provider account token managers; also the pool's account lists.
@@ -1210,9 +1235,9 @@ export function apply(ctx: Context, config: Config): void {
     poolHealth?.clear(provider, account)
     poolUsage?.invalidate(provider, account)
     poolAdapter?.invalidate()
-    // Pool membership follows the accounts: re-announce every route so the
-    // picker re-queries (the changed provider's own catalog may shift too).
-    for (const [route, handle] of handles) handle.replace([route])
+    // Account groups follow the accounts and preferences: recompute every
+    // provider's route set and re-announce it so the picker re-queries.
+    refreshRoutes()
   }
   // Per-model default effort overrides: start the load so the adapters'
   // synchronous `defaultEffortOf` callbacks see the persisted state as soon
@@ -1261,7 +1286,7 @@ export function apply(ctx: Context, config: Config): void {
     provider: ProviderId,
     adapter: AccountAwareAdapter,
   ): AdapterRegistrationHandle => {
-    const route = new AccountPreferencesAdapter({
+    const route = new AccountGroupsAdapter({
       provider,
       adapter,
       settings: preferences,
@@ -1273,7 +1298,9 @@ export function apply(ctx: Context, config: Config): void {
             label: accountOf(provider, session) ?? key,
           }),
         ),
+      defaultAccount: async () => accountTokens.get(provider)?.defaultAccount(),
     })
+    routeAdapters.set(provider, route)
     memberAdapters.set(provider, route.poolMember())
     return ctx.llm.registerAdapter([provider], route)
   }
@@ -1398,6 +1425,10 @@ export function apply(ctx: Context, config: Config): void {
                 (await accountTokens.get(provider)?.list()) ?? []
               ).map((entry) => entry.key)
               if (accounts.length === 0) return
+              // Two or more accounts have one picker group each and never move
+              // a request to another account, so automatic pooling stops here.
+              // Configured families and tiers are added after this block.
+              if (accounts.length >= 2) return
               const settings = preferences.get(provider).accounts
               const policyFor = (account: string) =>
                 settings && Object.hasOwn(settings, account)
@@ -1609,6 +1640,8 @@ export function apply(ctx: Context, config: Config): void {
     'dsh-subscriptions: cursor sessions',
   )
 
+  // Announce the account groups the stored accounts form on first load.
+  refreshRoutes(undefined, true)
   assembleRpc({
     ctx,
     config,
@@ -1616,6 +1649,7 @@ export function apply(ctx: Context, config: Config): void {
     preferences,
     adapters,
     handles,
+    refreshRoutes,
     accountTokens,
     fullCatalogs,
     codexAdapter,

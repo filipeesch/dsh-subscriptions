@@ -10,7 +10,7 @@
  */
 
 import type { ProviderId } from '../providers/ids.js'
-import type { ProviderStatus } from './SubscriptionsSection.js'
+import type { AccountStatus, ProviderStatus } from './SubscriptionsSection.js'
 
 /** Every provider the settings page can list or configure. */
 export type RosterProviderId =
@@ -200,4 +200,27 @@ export function configuredIds(
   rows: readonly ConfiguredRow[],
 ): ReadonlySet<RosterProviderId> {
   return new Set(rows.map((row) => row.id))
+}
+
+/** Expansion key of one OAuth account's disclosure row. */
+export function accountRowKey(
+  provider: RosterProviderId,
+  account: string,
+): string {
+  return `account:${provider}:${account}`
+}
+
+/** Expansion key of a provider's provider-wide settings disclosure. */
+export function providerSettingsKey(provider: RosterProviderId): string {
+  return `settings:${provider}`
+}
+
+/** The name an account row states: the saved alias, else its e-mail or key. */
+export function accountDisplayName(account: AccountStatus): string {
+  return account.alias || account.account || account.key
+}
+
+/** Whether the account has a model group of its own in the picker. */
+export function accountGroupListed(account: AccountStatus): boolean {
+  return account.groupListed !== false
 }

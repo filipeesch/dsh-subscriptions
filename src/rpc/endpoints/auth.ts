@@ -41,11 +41,35 @@ export const authEndpoints = {
         entries.map(([provider, status]) => {
           const visibleModels =
             controllers.providerSettings?.visibleModels?.(provider)
+          const accountStatus =
+            controllers.providerSettings?.accountStatus?.(provider)
           return [
             provider,
             {
               ...status,
               ...(visibleModels === undefined ? {} : { visibleModels }),
+              accounts: status.accounts.map((account) => {
+                const preferences =
+                  accountStatus !== undefined &&
+                  Object.hasOwn(accountStatus, account.key)
+                    ? accountStatus[account.key]
+                    : undefined
+                return {
+                  ...account,
+                  ...(preferences?.alias === undefined ||
+                  preferences.alias === ''
+                    ? {}
+                    : { alias: preferences.alias }),
+                  ...(preferences === undefined
+                    ? {}
+                    : {
+                        groupListed: preferences.groupListed,
+                        ...(preferences.entryCount === undefined
+                          ? {}
+                          : { entryCount: preferences.entryCount }),
+                      }),
+                }
+              }),
             },
           ]
         }),
@@ -71,14 +95,6 @@ export const authEndpoints = {
   async logout(payload, { controllers }) {
     const provider = readProvider(payload)
     await controllers.controller.logout(
-      provider,
-      readString(payload, 'account'),
-    )
-    return { ok: true }
-  },
-  async setDefault(payload, { controllers }) {
-    const provider = readProvider(payload)
-    await controllers.controller.setDefault(
       provider,
       readString(payload, 'account'),
     )

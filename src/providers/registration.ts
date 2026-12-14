@@ -167,10 +167,10 @@ export function buildCodexProvider(deps: ProviderBuildDeps): BuiltProvider {
     defaultEffortOf: (model: string) => defaultEffortOf('codex', model),
     contextWindowOf: (model) => deps.preferences.contextWindow(model),
     pool: deps.pool,
-    speedFor: (sessionId, model): boolean | Promise<boolean> =>
+    speedFor: (sessionId, model, account): boolean | Promise<boolean> =>
       sessionId !== undefined &&
       deps.selectedSpeed(sessionId, model) === 'fast' &&
-      adapter.supportsFastTier(model),
+      adapter.supportsFastTier(model, account),
   })
   return {
     adapter,

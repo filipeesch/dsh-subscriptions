@@ -12,7 +12,7 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
 import {
-  AccountPreferencesAdapter,
+  AccountGroupsAdapter,
   accountModelId,
 } from '../src/providers/account-preferences.js'
 import { ProviderSettingsStore } from '../src/provider-settings.js'
@@ -172,8 +172,8 @@ function codexTokensFor(accounts: string[]): AccountTokenManager<CodexSession> {
 }
 
 /** The registered Claude route over one raw adapter, with no pool and no preferences. */
-function routeFor(adapter: AccountAwareAdapter): AccountPreferencesAdapter {
-  return new AccountPreferencesAdapter({
+function routeFor(adapter: AccountAwareAdapter): AccountGroupsAdapter {
+  return new AccountGroupsAdapter({
     provider: 'claude',
     adapter,
     settings: new ProviderSettingsStore(
@@ -359,7 +359,7 @@ test('a stale Codex catalog confirming the model sends the request before the re
       return refresh.promise
     },
   })
-  const route = new AccountPreferencesAdapter({
+  const route = new AccountGroupsAdapter({
     provider: 'codex',
     adapter,
     settings: new ProviderSettingsStore(
@@ -699,7 +699,7 @@ test('Claude generation resolves capabilities from the selected account, not the
   await settings.set('claude', {
     accounts: { work: { independentEntry: true } },
   })
-  const route = new AccountPreferencesAdapter({
+  const route = new AccountGroupsAdapter({
     provider: 'claude',
     adapter,
     settings,
@@ -918,7 +918,7 @@ test('a failed cold discovery carries its fallback instead of a second unbounded
         : held.promise
     },
   })
-  const route = new AccountPreferencesAdapter({
+  const route = new AccountGroupsAdapter({
     provider: 'claude',
     adapter,
     settings: new ProviderSettingsStore(

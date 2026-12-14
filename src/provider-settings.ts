@@ -24,6 +24,11 @@ export interface AccountPreferences {
   independentEntry?: boolean
   /** Absent allows every model; [] allows none. */
   poolModels?: string[]
+  /**
+   * The models this account's own picker group lists. Absent lists every model
+   * the account serves; [] lists none. Kept apart from `poolModels`.
+   */
+  entryModels?: string[]
 }
 export interface ProviderPreferences {
   accounts?: Record<string, AccountPreferences>
@@ -87,13 +92,14 @@ export function validatePreferences(
           parsed[field] = account[field]
         }
       }
-      if (account.poolModels !== undefined) {
+      for (const field of ['poolModels', 'entryModels'] as const) {
+        if (account[field] === undefined) continue
         if (
-          !Array.isArray(account.poolModels) ||
-          account.poolModels.some((id) => typeof id !== 'string' || !id.trim())
+          !Array.isArray(account[field]) ||
+          account[field].some((id) => typeof id !== 'string' || !id.trim())
         )
-          throw new Error('poolModels must be an array of model ids')
-        parsed.poolModels = [...new Set(account.poolModels as string[])]
+          throw new Error(`${field} must be an array of model ids`)
+        parsed[field] = [...new Set(account[field] as string[])]
       }
       result.accounts[key] = parsed
     }

@@ -62,6 +62,12 @@ export interface AccountStatus {
   plan?: string
   /** Whether direct (non-pool) routes serve this account. */
   isDefault: boolean
+  /** Editable name saved for this account, when one is set. */
+  alias?: string
+  /** Whether the account's own model group is listed in the picker. */
+  groupListed?: boolean
+  /** Saved picker-model count when the account has an explicit selection. */
+  entryCount?: number
 }
 
 /** Login state of one provider, as rendered by the Settings page. */
@@ -110,10 +116,23 @@ export interface ProviderAccountCatalog {
   unavailable?: boolean
 }
 
+/** One account's local preference facts the status payload carries. */
+export interface AccountStatusPreferences {
+  alias?: string
+  groupListed: boolean
+  /** Saved picker-model count when the account has an explicit selection. */
+  entryCount?: number
+}
+
 /** Provider and account preference operations behind providerSettings/setProviderSettings. */
 export interface ProviderSettingsController {
   /** Local picker selection, without triggering model discovery. */
   visibleModels?(provider: ProviderId): string[] | undefined
+  /**
+   * Each account's saved alias and whether its picker group is listed, read
+   * from local preferences alone: a status read starts no model discovery.
+   */
+  accountStatus?(provider: ProviderId): Record<string, AccountStatusPreferences>
   get(provider: ProviderId, force: boolean): Promise<unknown>
   set(provider: ProviderId, settings: unknown): Promise<void>
 }
@@ -162,8 +181,6 @@ export interface AuthController {
   cancel(provider: ProviderId): Promise<void>
   /** Delete one account's stored session. */
   logout(provider: ProviderId, account: string): Promise<void>
-  /** Pin the account direct (non-pool) routes serve. */
-  setDefault(provider: ProviderId, account: string): Promise<void>
   /**
    * Current subscription usage of one account.
    * @param signal - caller cancellation from the RPC transport.

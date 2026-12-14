@@ -1,0 +1,349 @@
+<Screen
+  id="subscriptions-accounts"
+  title="Subscriptions · Claude with two accounts"
+  background="color.canvas"
+  layout="settings"
+  states={{
+    "work-open": { disclosures: { "claude-work": true } },
+    "personal-open": { disclosures: { "claude-personal": true } },
+    "manage-work": { open: ["claude-work-manager"], disclosures: { "claude-work": true } },
+    "manage-work-pool": { open: ["claude-work-manager"], disclosures: { "claude-work": true, "claude-work-pool": true } },
+    "manage-personal": { open: ["claude-personal-manager"], disclosures: { "claude-personal": true } },
+    "provider-settings-open": { disclosures: { "claude-provider-settings": true } }
+  }}
+>
+  <Variants id="roster" chosen="two-accounts">
+    <Variant branch="two-accounts">
+      <Stack id="subscriptions-heading" styleClass="roster-heading" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+        <Text variant="heading" fontSize="font.size.lg" fontWeight="font.weight.medium">Configured providers</Text>
+        <Button id="add-provider" styleClass="provider-action" onPress={navigate("add-provider")}>+ Add provider</Button>
+      </Stack>
+      <Card id="claude-entry" variant="outlined" padding="spacing.md" radius="radius.account" borderColor="color.border">
+        <Stack gap="spacing.md">
+          <Stack id="claude-header" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+            <Stack gap="spacing.xs">
+              <Text variant="heading" fontSize="font.size.md" fontWeight="font.weight.medium">Claude</Text>
+              <Text color="color.subtle" variant="caption">2 accounts connected · each has its own group in the model picker</Text>
+            </Stack>
+            <Button id="claude-add" styleClass="provider-action" size="sm" variant="secondary" onPress={open("claude-add-hint")}>Add account</Button>
+          </Stack>
+          <Card id="claude-work-account" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.stroke">
+            <Disclosure id="claude-work" label="Claude · Work · Max 5x · Picker group: 3 models" styleClass="provider-summary">
+              <Stack id="claude-work-detail" gap="spacing.md" padding="spacing.md">
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Text color="color.subtle" variant="caption" styleClass="copy-note">work.person@example.com · Expires Jan 1, 2100</Text>
+                  <Button id="claude-work-manage" styleClass="provider-action" size="sm" variant="secondary" onPress={open("claude-work-manager")}>Manage</Button>
+                </Stack>
+                <Divider />
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Stack direction="row" align="center" gap="spacing.sm" wrap>
+                    <Text variant="label">Usage</Text>
+                    <Text color="color.subtle" variant="caption">Plan: Max 5x</Text>
+                  </Stack>
+                  <Button id="claude-work-refresh" styleClass="provider-action" size="sm" variant="secondary">Refresh</Button>
+                </Stack>
+                <Stack gap="spacing.xs">
+                  <Stack direction="row" justify="between" gap="spacing.xs" wrap>
+                    <Text color="color.subtle" variant="caption">5-hour window</Text>
+                    <Text color="color.subtle" variant="caption">31% used · 40% elapsed</Text>
+                  </Stack>
+                  <Progress id="claude-work-five-hour" value={31} label="Work 5-hour window usage" tone="success" />
+                </Stack>
+                <Stack gap="spacing.xs">
+                  <Stack direction="row" justify="between" gap="spacing.xs" wrap>
+                    <Text color="color.subtle" variant="caption">Weekly</Text>
+                    <Text color="color.subtle" variant="caption">62% used · 50% elapsed</Text>
+                  </Stack>
+                  <Progress id="claude-work-weekly" value={62} label="Work Weekly usage" tone="warning" />
+                </Stack>
+                <Stack direction="row" justify="end">
+                  <Button id="claude-work-sign-out" styleClass="provider-action" variant="secondary" size="sm">Sign out of Work…</Button>
+                </Stack>
+              </Stack>
+            </Disclosure>
+          </Card>
+          <Variants id="personal-row" chosen="has-group">
+    <Variant branch="has-group">
+          <Card id="claude-personal-account" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.stroke">
+            <Disclosure id="claude-personal" label="Claude · filipe.a-very-long-personal-address@example.org · Pro · Picker group: 1 model" styleClass="provider-summary">
+              <Stack id="claude-personal-detail" gap="spacing.md" padding="spacing.md">
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Text color="color.subtle" variant="caption" styleClass="copy-note">filipe.a-very-long-personal-address@example.org · Expires Jan 1, 2100</Text>
+                  <Button id="claude-personal-manage" styleClass="provider-action" size="sm" variant="secondary" onPress={open("claude-personal-manager")}>Manage</Button>
+                </Stack>
+                <Divider />
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Stack direction="row" align="center" gap="spacing.sm" wrap>
+                    <Text variant="label">Usage</Text>
+                    <Text color="color.subtle" variant="caption">Plan: Pro</Text>
+                  </Stack>
+                  <Button id="claude-personal-refresh" styleClass="provider-action" size="sm" variant="secondary">Refresh</Button>
+                </Stack>
+                <Text color="color.subtle" variant="caption" styleClass="copy-note">Usage is not available for this account right now.</Text>
+                <Stack direction="row" justify="end">
+                  <Button id="claude-personal-sign-out" styleClass="provider-action" variant="secondary" size="sm">Sign out of this account…</Button>
+                </Stack>
+              </Stack>
+            </Disclosure>
+          </Card>
+    </Variant>
+    <Variant branch="no-group">
+          <Card id="claude-personal-account" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.stroke">
+            <Disclosure id="claude-personal" label="Claude · filipe.a-very-long-personal-address@example.org · Pro · No picker group" styleClass="provider-summary">
+              <Stack id="claude-personal-detail" gap="spacing.md" padding="spacing.md">
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Text color="color.subtle" variant="caption" styleClass="copy-note">filipe.a-very-long-personal-address@example.org · Expires Jan 1, 2100</Text>
+                  <Button id="claude-personal-manage" styleClass="provider-action" size="sm" variant="secondary" onPress={open("claude-personal-manager")}>Manage</Button>
+                </Stack>
+                <Divider />
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Stack direction="row" align="center" gap="spacing.sm" wrap>
+                    <Text variant="label">Usage</Text>
+                    <Text color="color.subtle" variant="caption">Plan: Pro</Text>
+                  </Stack>
+                  <Button id="claude-personal-refresh" styleClass="provider-action" size="sm" variant="secondary">Refresh</Button>
+                </Stack>
+                <Text color="color.subtle" variant="caption" styleClass="copy-note">Usage is not available for this account right now.</Text>
+                <Stack direction="row" justify="end">
+                  <Button id="claude-personal-sign-out" styleClass="provider-action" variant="secondary" size="sm">Sign out of this account…</Button>
+                </Stack>
+              </Stack>
+            </Disclosure>
+          </Card>
+    </Variant>
+          </Variants>
+          <Disclosure id="claude-provider-settings" label="Provider settings · All Claude accounts" styleClass="nested-summary">
+            <Stack id="claude-provider-detail" gap="spacing.sm" padding="spacing.md">
+              <Text color="color.subtle" variant="caption" styleClass="copy-note">These apply to every Claude account. Which models each account shows is set in its Manage dialog.</Text>
+              <Checkbox id="claude-visible-auto" label="Provider: show every model, including new ones" checked />
+              <Select id="claude-cache-ttl" styleClass="field" label="Prompt cache time" value="5m" options={[
+                { label: "5 minutes (default)", value: "5m" }, { label: "1 hour", value: "1h" }
+              ]} />
+            </Stack>
+          </Disclosure>
+        </Stack>
+      </Card>
+    </Variant>
+    <Variant branch="one-account">
+      <Stack id="subscriptions-heading" styleClass="roster-heading" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+        <Text variant="heading" fontSize="font.size.lg" fontWeight="font.weight.medium">Configured providers</Text>
+        <Button id="add-provider" styleClass="provider-action" onPress={navigate("add-provider")}>+ Add provider</Button>
+      </Stack>
+      <Card id="claude-entry" variant="outlined" padding="spacing.md" radius="radius.account" borderColor="color.border">
+        <Stack gap="spacing.md">
+          <Stack id="claude-header" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+            <Stack gap="spacing.xs">
+              <Text variant="heading" fontSize="font.size.md" fontWeight="font.weight.medium">Claude</Text>
+              <Text color="color.subtle" variant="caption">1 account connected</Text>
+            </Stack>
+            <Button id="claude-add" styleClass="provider-action" size="sm" variant="secondary" onPress={open("claude-add-hint")}>Add account</Button>
+          </Stack>
+          <Card id="claude-work-account" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.stroke">
+            <Disclosure id="claude-work" label="Claude · work.person@example.com · Max 5x · Only account" styleClass="provider-summary">
+              <Stack id="claude-work-detail" gap="spacing.md" padding="spacing.md">
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Text color="color.subtle" variant="caption" styleClass="copy-note">work.person@example.com · Expires Jan 1, 2100</Text>
+                  <Button id="claude-work-manage" styleClass="provider-action" size="sm" variant="secondary" onPress={open("claude-work-manager")}>Manage</Button>
+                </Stack>
+                <Divider />
+                <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+                  <Stack direction="row" align="center" gap="spacing.sm" wrap>
+                    <Text variant="label">Usage</Text>
+                    <Text color="color.subtle" variant="caption">Plan: Max 5x</Text>
+                  </Stack>
+                  <Button id="claude-work-refresh" styleClass="provider-action" size="sm" variant="secondary">Refresh</Button>
+                </Stack>
+                <Stack gap="spacing.xs">
+                  <Stack direction="row" justify="between" gap="spacing.xs" wrap>
+                    <Text color="color.subtle" variant="caption">5-hour window</Text>
+                    <Text color="color.subtle" variant="caption">31% used · 40% elapsed</Text>
+                  </Stack>
+                  <Progress id="claude-work-five-hour" value={31} label="Work 5-hour window usage" tone="success" />
+                </Stack>
+                <Stack gap="spacing.xs">
+                  <Stack direction="row" justify="between" gap="spacing.xs" wrap>
+                    <Text color="color.subtle" variant="caption">Weekly</Text>
+                    <Text color="color.subtle" variant="caption">62% used · 50% elapsed</Text>
+                  </Stack>
+                  <Progress id="claude-work-weekly" value={62} label="Work Weekly usage" tone="warning" />
+                </Stack>
+                <Stack direction="row" justify="end">
+                  <Button id="claude-work-sign-out" styleClass="provider-action" variant="secondary" size="sm">Sign out…</Button>
+                </Stack>
+              </Stack>
+            </Disclosure>
+          </Card>
+          <Disclosure id="claude-provider-settings" label="Provider settings · All Claude accounts" styleClass="nested-summary">
+            <Stack id="claude-provider-detail" gap="spacing.sm" padding="spacing.md">
+              <Text color="color.subtle" variant="caption" styleClass="copy-note">These apply to every Claude account. Which models each account shows is set in its Manage dialog.</Text>
+              <Checkbox id="claude-visible-auto" label="Provider: show every model, including new ones" checked />
+              <Select id="claude-cache-ttl" styleClass="field" label="Prompt cache time" value="5m" options={[
+                { label: "5 minutes (default)", value: "5m" }, { label: "1 hour", value: "1h" }
+              ]} />
+            </Stack>
+          </Disclosure>
+        </Stack>
+      </Card>
+    </Variant>
+    <Variant branch="loading">
+      <Stack id="subscriptions-heading" styleClass="roster-heading" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+        <Text variant="heading" fontSize="font.size.lg" fontWeight="font.weight.medium">Configured providers</Text>
+        <Button id="add-provider" styleClass="provider-action" disabled>+ Add provider</Button>
+      </Stack>
+      <Card variant="outlined" padding="spacing.lg" radius="radius.card" borderColor="color.border">
+        <Stack gap="spacing.sm" align="start">
+          <Text id="loading-accounts" color="color.subtle">Reading Claude accounts…</Text>
+        </Stack>
+      </Card>
+    </Variant>
+    <Variant branch="read-failed">
+      <Stack id="subscriptions-heading" styleClass="roster-heading" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+        <Text variant="heading" fontSize="font.size.lg" fontWeight="font.weight.medium">Configured providers</Text>
+        <Button id="add-provider" styleClass="provider-action" disabled>+ Add provider</Button>
+      </Stack>
+      <Card variant="outlined" padding="spacing.lg" radius="radius.card" borderColor="color.border">
+        <Stack gap="spacing.sm" align="start">
+          <Text variant="label">Could not read Claude accounts</Text>
+          <Text color="color.subtle">Your saved account settings are unchanged. Retry to see them.</Text>
+          <Button id="retry-accounts" variant="secondary" styleClass="provider-action">Retry</Button>
+        </Stack>
+      </Card>
+    </Variant>
+    <Variant branch="catalog-unavailable">
+      <Stack id="subscriptions-heading" styleClass="roster-heading" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+        <Text variant="heading" fontSize="font.size.lg" fontWeight="font.weight.medium">Configured providers</Text>
+        <Button id="add-provider" styleClass="provider-action" onPress={navigate("add-provider")}>+ Add provider</Button>
+      </Stack>
+      <Card id="claude-entry" variant="outlined" padding="spacing.md" radius="radius.account" borderColor="color.border">
+        <Stack gap="spacing.md">
+          <Stack id="claude-header" direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+            <Stack gap="spacing.xs">
+              <Text variant="heading" fontSize="font.size.md" fontWeight="font.weight.medium">Claude</Text>
+              <Text color="color.subtle" variant="caption">2 accounts connected</Text>
+            </Stack>
+            <Button id="claude-add" styleClass="provider-action" size="sm" variant="secondary" onPress={open("claude-add-hint")}>Add account</Button>
+          </Stack>
+          <Card id="claude-work-account" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.stroke">
+            <Disclosure id="claude-work" label="Claude · Work · Max 5x · Picker group: saved selection kept" styleClass="provider-summary">
+              <Stack id="claude-work-detail" gap="spacing.sm" padding="spacing.md">
+                <Callout id="claude-work-catalog" title="Model list unavailable" tone="warning">
+                  <Text variant="caption">This account’s models could not be read. Your saved selection is kept and nothing changes until you save.</Text>
+                </Callout>
+                <Button id="claude-work-catalog-retry" styleClass="provider-action" size="sm" variant="secondary">Retry reading models</Button>
+              </Stack>
+            </Disclosure>
+          </Card>
+          <Disclosure id="claude-provider-settings" label="Provider settings · All Claude accounts" styleClass="nested-summary">
+            <Stack id="claude-provider-detail" gap="spacing.sm" padding="spacing.md">
+              <Text color="color.subtle" variant="caption" styleClass="copy-note">These apply to every Claude account. Which models each account shows is set in its Manage dialog.</Text>
+              <Checkbox id="claude-visible-auto" label="Provider: show every model, including new ones" checked />
+              <Select id="claude-cache-ttl" styleClass="field" label="Prompt cache time" value="5m" options={[
+                { label: "5 minutes (default)", value: "5m" }, { label: "1 hour", value: "1h" }
+              ]} />
+            </Stack>
+          </Disclosure>
+        </Stack>
+      </Card>
+    </Variant>
+  </Variants>
+  <Modal id="claude-work-manager" title="Manage Claude · Work" size="lg" styleClass="account-dialog">
+    <Stack id="claude-work-form" gap="spacing.md">
+      <Input id="claude-work-name" styleClass="field" label="Account name" value="Work" />
+      <Text color="color.subtle" variant="caption" styleClass="copy-note">work.person@example.com. The picker group is titled “Claude · Work”. Renaming never changes which account the group uses.</Text>
+      <Divider />
+                <Stack gap="spacing.sm">
+                  <Text variant="label">Models in the picker</Text>
+                  <Text color="color.subtle" variant="caption" styleClass="copy-note">Only these models appear in this account’s group. Requests through that group never use another account.</Text>
+                  <Checkbox id="claude-work-models-auto" label="Picker: include every model this account can use, including new ones" />
+                  <Stack direction="row" gap="spacing.sm" wrap>
+                    <Button id="claude-work-models-all" styleClass="provider-action" size="sm" variant="secondary">Select all</Button>
+                    <Button id="claude-work-models-none" styleClass="provider-action" size="sm" variant="secondary">Clear selection</Button>
+                  </Stack>
+                <Checkbox id="claude-work-model-opus" label="Example Opus model" checked />
+                <Checkbox id="claude-work-model-sonnet" label="Example Sonnet model" checked />
+                <Checkbox id="claude-work-model-haiku" label="Example Haiku model" checked />
+                </Stack>
+                <Disclosure id="claude-work-pool" label="Advanced · Automatic account pool" styleClass="nested-summary">
+                  <Stack id="claude-work-pool-options" gap="spacing.sm" padding="spacing.sm">
+                    <Text variant="label">Separate from the picker</Text>
+                    <Text color="color.subtle" variant="caption" styleClass="copy-note">This only affects configured pools that spread requests across accounts. It does not change the picker group.</Text>
+                    <Checkbox id="claude-work-in-pool" label="Include in the LLM account pool" checked />
+                    <Checkbox id="claude-work-pool-auto" label="Pool: allow every model, including future models" checked />
+                  </Stack>
+                </Disclosure>
+                <Variants id="work-edit" chosen="clean">
+                <Variant branch="clean">
+                <Stack id="claude-work-actions" direction="row" justify="end" align="center" gap="spacing.sm" wrap>
+                  <Button id="claude-work-cancel" styleClass="provider-action" variant="secondary" onPress={close("claude-work-manager")}>Cancel</Button>
+                  <Button id="claude-work-save" styleClass="provider-action" disabled>Save account</Button>
+                </Stack>
+                </Variant>
+                <Variant branch="unsaved">
+                <Callout id="claude-work-unsaved" title="Unsaved changes to Work" tone="info">
+                  <Text variant="caption">Nothing is written until you save. Other accounts are not affected.</Text>
+                </Callout>
+                <Stack id="claude-work-actions" direction="row" justify="end" align="center" gap="spacing.sm" wrap>
+                  <Button id="claude-work-cancel" styleClass="provider-action" variant="secondary" onPress={close("claude-work-manager")}>Cancel</Button>
+                  <Button id="claude-work-save" styleClass="provider-action">Save account</Button>
+                </Stack>
+                </Variant>
+                <Variant branch="saving">
+                <Stack id="claude-work-actions" direction="row" justify="end" align="center" gap="spacing.sm" wrap>
+                  <Text color="color.subtle" variant="caption">Saving Work…</Text>
+                  <Button id="claude-work-cancel" styleClass="provider-action" variant="secondary" disabled>Cancel</Button>
+                  <Button id="claude-work-save" styleClass="provider-action" disabled>Saving…</Button>
+                </Stack>
+                </Variant>
+                <Variant branch="save-error">
+                <Callout id="claude-work-save-error" title="Could not save Work" tone="danger">
+                  <Text variant="caption">Your edits are still here and nothing changed. Try again.</Text>
+                </Callout>
+                <Stack id="claude-work-actions" direction="row" justify="end" align="center" gap="spacing.sm" wrap>
+                  <Button id="claude-work-cancel" styleClass="provider-action" variant="secondary" onPress={close("claude-work-manager")}>Cancel</Button>
+                  <Button id="claude-work-save" styleClass="provider-action">Try again</Button>
+                </Stack>
+                </Variant>
+                </Variants>
+    </Stack>
+  </Modal>
+  <Modal id="claude-personal-manager" title="Manage Claude · e-mail account" size="lg" styleClass="account-dialog">
+    <Stack id="claude-personal-form" gap="spacing.md">
+      <Input id="claude-personal-name" styleClass="field" label="Account name" placeholder="filipe.a-very-long-personal-address@example.org" />
+      <Text color="color.subtle" variant="caption" styleClass="copy-note">Without a name, the picker group uses the e-mail.</Text>
+      <Divider />
+                <Stack gap="spacing.sm">
+                  <Text variant="label">Models in the picker</Text>
+                  <Text color="color.subtle" variant="caption" styleClass="copy-note">Only these models appear in this account’s group. Requests through that group never use another account.</Text>
+                  <Checkbox id="claude-personal-models-auto" label="Picker: include every model this account can use, including new ones" />
+                  <Stack direction="row" gap="spacing.sm" wrap>
+                    <Button id="claude-personal-models-all" styleClass="provider-action" size="sm" variant="secondary">Select all</Button>
+                    <Button id="claude-personal-models-none" styleClass="provider-action" size="sm" variant="secondary">Clear selection</Button>
+                  </Stack>
+                <Checkbox id="claude-personal-model-opus" label="Example Opus model" />
+                <Checkbox id="claude-personal-model-sonnet" label="Example Sonnet model" checked />
+                <Checkbox id="claude-personal-model-haiku" label="Example Haiku model" />
+                </Stack>
+                <Disclosure id="claude-personal-pool" label="Advanced · Automatic account pool" styleClass="nested-summary">
+                  <Stack id="claude-personal-pool-options" gap="spacing.sm" padding="spacing.sm">
+                    <Text variant="label">Separate from the picker</Text>
+                    <Text color="color.subtle" variant="caption" styleClass="copy-note">This only affects configured pools that spread requests across accounts. It does not change the picker group.</Text>
+                    <Checkbox id="claude-personal-in-pool" label="Include in the LLM account pool" checked />
+                    <Checkbox id="claude-personal-pool-auto" label="Pool: allow every model, including future models" checked />
+                  </Stack>
+                </Disclosure>
+                <Stack id="claude-personal-actions" direction="row" justify="end" align="center" gap="spacing.sm" wrap>
+                  <Button id="claude-personal-cancel" styleClass="provider-action" variant="secondary" onPress={close("claude-personal-manager")}>Cancel</Button>
+                  <Button id="claude-personal-save" styleClass="provider-action" disabled>Save account</Button>
+                </Stack>
+    </Stack>
+  </Modal>
+  <Modal id="claude-add-hint" title="Add a Claude account" styleClass="provider-dialog">
+    <Stack gap="spacing.md">
+      <Text color="color.subtle" variant="caption" styleClass="copy-note">Sign in to the other Claude account in your browser first, then continue. Authorizing while the first account is still signed in connects the same account again. The new account gets its own picker group.</Text>
+      <Stack direction="row" justify="end" gap="spacing.sm" wrap>
+        <Button id="claude-add-cancel" styleClass="provider-action" variant="secondary" onPress={close("claude-add-hint")}>Cancel</Button>
+        <Button id="claude-add-continue" styleClass="provider-action" onPress={navigate("claude-browser")}>Continue in browser</Button>
+      </Stack>
+    </Stack>
+  </Modal>
+</Screen>

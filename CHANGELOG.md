@@ -1,3 +1,41 @@
+## v0.9.0 — 2026-12-14
+
+- **Each connected account is its own model-picker group.** With two or more
+  accounts of one OAuth-session provider, the picker lists one group per
+  account, titled "Provider · name" (the e-mail until a name is set), and each
+  group lists only that account's models. The separation has no opt-in setting.
+  One account keeps the single provider-named group. An account's **Manage**
+  dialog sets its name and which models its group lists, apart from its pool
+  allowlist. Settings lists every account row on load, each expanding to its
+  identity, usage, sign-out, and Manage, while provider-wide model and cache
+  settings sit in the provider's own disclosure.
+- **An account group never borrows another account.** A request through a group
+  uses only that account's credentials; exhausted quota, a failed credential, or
+  a removed account fails the request instead of moving to the other account.
+  Automatic pooling of ordinary models across accounts is off once a provider
+  has two or more accounts; configured families and tiers still fail over. This
+  is a behavior change for readers with two accounts.
+- **The "independent entry" opt-in is gone for multi-account providers.** Saved
+  settings keep loading and the flag still applies to single-account installs,
+  but with two or more accounts every account has its own group. The plugin
+  keeps its internal default account so sessions saved before this change still
+  resolve.
+- **No default-account control, and the picker no longer follows pool
+  selection.** Settings shows no default marker or default-first ordering and
+  offers no "set as default" action; the plugin keeps an internal default
+  account for the provider's bare route so saved sessions resolve. The picker no
+  longer hides models because of `poolEnabled` or `poolModels`: those limit only
+  pool membership and routing, while each account's picker selection is the
+  separate list edited in Manage. Configured families and tiers stay listed on
+  the provider route even when the default account's picker selection does not
+  include them. With two accounts, the Codex fast tier is decided by the account
+  that serves the request: a group whose account does not advertise the fast
+  tier sends the request without it.
+- **The usage bar follows the selected account group.** The footer bar and its
+  expanded dialog read the account behind the selected model's group, show no
+  bar when that account has no reading, and never fall back to another account's
+  numbers.
+
 ## v0.8.1 — 2026-12-14
 
 - **Two Claude subscriptions share one machine without swapping tokens.** A

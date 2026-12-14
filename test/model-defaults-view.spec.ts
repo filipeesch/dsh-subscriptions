@@ -151,34 +151,24 @@ function editor(
   return { component, ref }
 }
 
-// The native dialog is not mounted: do not interpret these stubs as DOM coverage.
+// The provider-wide settings panel mounts inline; the harness runs its hooks
+// and the model editor as a child component, without DOM layout.
 function manager(
   rpc: ConnectionHandle['rpc'],
   provider: SubscriptionProvider = 'codex',
 ) {
-  let closed = 0
-  const previousDocument = Object.getOwnPropertyDescriptor(
-    globalThis,
-    'document',
-  )
-  Object.defineProperty(globalThis, 'document', {
-    configurable: true,
-    value: { activeElement: null },
-  })
-  const dialog = { showModal() {}, close() {} }
-  const component = new Component(() => {
-    const tree = ProviderAccountManager({
+  let saved = 0
+  const component = new Component(() =>
+    ProviderAccountManager({
       provider,
       name: 'Codex',
       rpc,
       t,
-      onClose: () => {
-        closed++
+      onSaved: () => {
+        saved++
       },
-    })
-    ;(tree as unknown as { ref: { current: unknown } }).ref.current = dialog
-    return tree
-  })
+    }),
+  )
   component.render()
   const child = nodes(component.tree).find(
     (node) => node.type === ProviderModelEditor,
@@ -191,25 +181,10 @@ function manager(
     component,
     models: models.component,
     ref,
-    closed: () => closed,
+    closed: () => saved,
     cleanup() {
-      // Cleanup never restores focus because the stub's previous activeElement is null.
-      const previousHTMLElement = Object.getOwnPropertyDescriptor(
-        globalThis,
-        'HTMLElement',
-      )
-      Object.defineProperty(globalThis, 'HTMLElement', {
-        configurable: true,
-        value: class {},
-      })
       models.component.unmount()
       component.unmount()
-      if (previousHTMLElement)
-        Object.defineProperty(globalThis, 'HTMLElement', previousHTMLElement)
-      else Reflect.deleteProperty(globalThis, 'HTMLElement')
-      if (previousDocument)
-        Object.defineProperty(globalThis, 'document', previousDocument)
-      else Reflect.deleteProperty(globalThis, 'document')
     },
   }
 }
