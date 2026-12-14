@@ -1,15 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
-  AccountPreferencesAdapter,
-  accountModelId,
-  parseAccountModelId,
+  AccountGroupsAdapter,
   accountAllowsPool,
+  accountModelId,
 } from '../src/providers/account-preferences.js'
 import {
   ProviderSettingsStore,
@@ -21,7 +20,6 @@ import { PoolUsageTracker } from '../src/providers/pool-usage.js'
 
 class Raw extends LlmAdapter {
   calls: string[] = []
-  failAccount?: string
   async listOwnModels(provider: string, account?: string) {
     return [
       { provider, id: 'm:/模型', name: 'Model' },
@@ -50,7 +48,7 @@ class Raw extends LlmAdapter {
     account: string,
   ): AsyncIterable<StreamChunk> {
     this.calls.push(`stream:${account}:${options.model}`)
-    if (this.failAccount === account)
+    if (options.model === 'reject-b' && account === 'b')
       throw new LlmError('quota exhausted', 'RATE_LIMIT')
     yield { type: 'text-delta', index: 0, text: 'ok' }
     yield { type: 'finish', reason: { kind: 'stop' } }
@@ -67,13 +65,13 @@ async function consume(route: LlmAdapter, id: string) {
   }
 }
 
-test('account preferences validate, persist and distinguish absent and empty allowlists', async () => {
+test('account preferences validate, persist and keep entry and pool selections apart', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'account-preferences-'))
   try {
     const store = new ProviderSettingsStore(join(dir, 'settings.json'))
     await store.set('codex', {
       accounts: JSON.parse(
-        '{"__proto__":{"alias":"  Work  ","poolEnabled":false,"independentEntry":true,"poolModels":[]},"b":{}}',
+        '{"__proto__":{"alias":"  Work  ","poolEnabled":false,"independentEntry":true,"poolModels":[],"entryModels":["m","m","n"]},"b":{}}',
       ),
     })
     const prefs = new ProviderSettingsStore(store.path).get('codex').accounts!
@@ -82,95 +80,85 @@ test('account preferences validate, persist and distinguish absent and empty all
     assert.equal(accountAllowsPool(prefs.b, 'm'), true)
     assert.equal(accountAllowsPool({ poolModels: [] }, 'm'), false)
     assert.equal(accountAllowsPool({ poolModels: ['m'] }, 'm'), true)
+    assert.deepEqual(prefs['__proto__'].entryModels, ['m', 'n'])
+    assert.equal(prefs.b.entryModels, undefined)
     for (const account of [
       { poolEnabled: 'true' },
       { independentEntry: 1 },
       { poolModels: [null] },
+      { entryModels: 'm' },
+      { entryModels: ['  '] },
+      { entryModels: [7] },
       { alias: 3 },
       [],
     ])
       assert.throws(() =>
         validatePreferences('codex', { accounts: { a: account } }),
       )
+    assert.deepEqual(
+      validatePreferences('codex', {
+        accounts: { a: { entryModels: [] } },
+      }).accounts!.a.entryModels,
+      [],
+    )
+    // A settings file written before entryModels existed loads unchanged.
+    await writeFile(
+      store.path,
+      JSON.stringify({
+        providers: {
+          codex: { accounts: { a: { alias: 'Old', poolModels: [] } } },
+        },
+        toolHistory: [],
+      }),
+    )
+    const loaded = new ProviderSettingsStore(store.path).get('codex')
+    assert.deepEqual(loaded.accounts, {
+      a: { alias: 'Old', poolModels: [] },
+    })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('independent entries use stable IDs, raw account capabilities and no default fallback', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'account-route-'))
+test('the picker group lists models the pool policy excludes, and routes them directly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'account-pool-'))
   try {
     const settings = new ProviderSettingsStore(join(dir, 'settings.json'))
     const raw = new Raw()
-    let accounts = [
-      { key: 'a:/账户', label: 'Original' },
-      { key: 'b', label: 'Other' },
-    ]
-    const route = new AccountPreferencesAdapter({
+    const accounts = [{ key: 'a', label: 'A' }]
+    const route = new AccountGroupsAdapter({
       provider: 'codex',
       adapter: raw,
       settings,
       accounts: async () => accounts,
       pool: () => undefined,
     })
-    const id = accountModelId('a:/账户', 'm:/模型')
-    assert.deepEqual(parseAccountModelId(id), {
-      account: 'a:/账户',
-      model: 'm:/模型',
-    })
-    await settings.set('codex', {
-      accounts: {
-        'a:/账户': {
-          alias: 'Work',
-          independentEntry: true,
-          poolEnabled: false,
-          poolModels: [],
-        },
-      },
-    })
-    assert.equal(
-      (await route.listModels('codex')).find((model) => model.id === id)?.name,
-      'Work · Model',
+    await settings.set('codex', { accounts: { a: { poolModels: [] } } })
+    assert.deepEqual(
+      (await route.listModels('codex')).map((model) => model.id),
+      ['m:/模型'],
     )
-    assert.equal(
-      (await route.resolveModel('codex', id)).context?.contextWindow,
-      100,
-    )
-    await consume(route, id)
-    assert.ok(raw.calls.includes('stream:a:/账户:m:/模型'))
-    raw.failAccount = 'a:/账户'
-    const beforeFailure = raw.calls.length
-    await assert.rejects(consume(route, id), /quota exhausted/)
-    assert.deepEqual(raw.calls.slice(beforeFailure), ['stream:a:/账户:m:/模型'])
-    delete raw.failAccount
     await consume(route, 'm:/模型')
-    assert.ok(raw.calls.includes('stream:b:m:/模型'))
+    assert.ok(raw.calls.includes('stream:a:m:/模型'))
+    // A saved picker selection empty means no group model and no request.
     await settings.set('codex', {
-      accounts: {
-        'a:/账户': { independentEntry: false },
-        b: { poolModels: [] },
-      },
+      accounts: { a: { poolModels: [], entryModels: [] } },
     })
-    await assert.rejects(consume(route, id), /unavailable/)
-    await assert.rejects(route.resolveModel('codex', id), /unavailable/)
-    accounts = []
-    await assert.rejects(consume(route, id), /unavailable/)
-    await assert.rejects(consume(route, '~account:broken'), /Invalid/)
-    await assert.rejects(consume(route, '~account:%ZZ:m'), /Invalid/)
-    await assert.rejects(consume(route, 'm:/模型'), /No eligible/)
+    assert.deepEqual(await route.listModels('codex'), [])
+    await assert.rejects(consume(route, 'm:/模型'), /Account route unavailable/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('singleton and explicit families/tiers enforce account and model exclusion at pool seams', async () => {
+test('configured families and tiers enforce account policy at pool seams', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'account-pool-'))
   try {
     const settings = new ProviderSettingsStore(join(dir, 'settings.json'))
     const raw = new Raw()
-    let pool: PoolAdapter | undefined
     let accounts = [{ key: 'a', label: 'A' }]
-    const route = new AccountPreferencesAdapter({
+    let pool: PoolAdapter | undefined
+    const route = new AccountGroupsAdapter({
       provider: 'codex',
       adapter: raw,
       settings,
@@ -178,7 +166,6 @@ test('singleton and explicit families/tiers enforce account and model exclusion 
       pool: () => pool,
     })
     await settings.set('codex', { accounts: { a: { poolModels: [] } } })
-    await assert.rejects(consume(route, 'm:/模型'), /No eligible/)
     pool = new PoolAdapter({
       adapters: { codex: route.poolMember() },
       health: new PoolHealthRegistry(),
@@ -203,7 +190,6 @@ test('singleton and explicit families/tiers enforce account and model exclusion 
       await assert.rejects(route.resolveModel('codex', id), /no usable member/)
     }
     assert.equal(raw.calls.length, 0)
-    assert.deepEqual(await route.listModels('codex'), [])
     await settings.set('codex', {
       accounts: { a: { poolModels: ['m:/模型'] } },
     })
@@ -263,7 +249,7 @@ test("a timed-out discovery falls back to the account's last known catalog", asy
     }
     const settings = new ProviderSettingsStore(join(dir, 'settings.json'))
     const raw = new Hanging()
-    const route = new AccountPreferencesAdapter({
+    const route = new AccountGroupsAdapter({
       provider: 'codex',
       adapter: raw,
       settings,
@@ -278,7 +264,38 @@ test("a timed-out discovery falls back to the account's last known catalog", asy
     await consume(route, 'm:/模型')
     assert.ok(raw.calls.includes('stream:a:m:/模型'))
     raw.known = undefined
-    await assert.rejects(consume(route, 'm:/模型'), /No eligible/)
+    await assert.rejects(consume(route, 'm:/模型'), /Account route unavailable/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('an account-scoped id of a removed account fails without another account serving it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'account-removed-'))
+  try {
+    const settings = new ProviderSettingsStore(join(dir, 'settings.json'))
+    const raw = new Raw()
+    let accounts = [
+      { key: 'a', label: 'A' },
+      { key: 'b', label: 'B' },
+    ]
+    const route = new AccountGroupsAdapter({
+      provider: 'codex',
+      adapter: raw,
+      settings,
+      accounts: async () => accounts,
+      pool: () => undefined,
+    })
+    const id = accountModelId('b', 'm:/模型')
+    accounts = accounts.filter((entry) => entry.key !== 'b')
+    await assert.rejects(consume(route, id), /Account route unavailable/)
+    await assert.rejects(
+      route.resolveModel('codex', id),
+      /Account route unavailable/,
+    )
+    await assert.rejects(consume(route, '~account:broken'), /Invalid/)
+    await assert.rejects(consume(route, '~account:%ZZ:m'), /Invalid/)
+    assert.equal(raw.calls.length, 0)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

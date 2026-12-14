@@ -805,7 +805,7 @@ test('a default Claude pool sends the tool result while the stale catalog refres
   assert.ok(catalogCalls >= 1, 'the stale catalog refreshed behind the request')
 })
 
-test('a Claude pool honours quota and still sends while a catalog refresh is held', async (t) => {
+test('two Claude accounts route an ordinary model through the default account only', async (t) => {
   const { ctx, harness } = await mountPlugin(t, ['claude'], { pool: true })
   await saveAccountSession('claude', 'default', {
     accessToken: 'token-a',
@@ -880,16 +880,13 @@ test('a Claude pool honours quota and still sends while a catalog refresh is hel
   assert.equal(requests.length, 2, 'the tool result reached the provider')
   assert.ok(
     requests.every(
-      (request) => request.headers.authorization === 'Bearer token-b',
+      (request) => request.headers.authorization === 'Bearer token-a',
     ),
-    'the exhausted default account did not serve the request',
+    'the default account served the ordinary model and the spare was not used',
   )
   assert.match(JSON.stringify(requests[1]!.body), /echo:hi/)
-  await waitUntil(() => defaultCatalogCalls >= 1)
-  assert.ok(
-    defaultCatalogCalls >= 1,
-    'the held refresh belonged to the excluded account',
-  )
+  assert.equal(defaultCatalogCalls, 0)
+  heldDefaultCatalog.settle(new Response('', { status: 503 }))
 })
 
 test('a default Codex pool sends the tool result while the stale catalog refresh is held', async (t) => {
@@ -955,7 +952,7 @@ test('a default Codex pool sends the tool result while the stale catalog refresh
   assert.ok(catalogCalls >= 1, 'the stale catalog refreshed behind the request')
 })
 
-test('a Codex pool honours quota and still sends while a catalog refresh is held', async (t) => {
+test('two Codex accounts route an ordinary model through the default account only', async (t) => {
   const { ctx, harness } = await mountPlugin(t, ['codex'], { pool: true })
   await saveAccountSession('codex', 'default', {
     accessToken: 'codex-token-a',
@@ -975,7 +972,6 @@ test('a Codex pool honours quota and still sends while a catalog refresh is held
   )
   const heldDefaultCatalog = deferred<Response>()
   const requests: GenerationRequest[] = []
-  let defaultCatalogCalls = 0
   t.mock.method(
     globalThis,
     'fetch',
@@ -992,10 +988,8 @@ test('a Codex pool honours quota and still sends while a catalog refresh is held
         )
       }
       if (url.startsWith(CODEX_MODELS_URL)) {
-        if (authorization === 'Bearer codex-token-a') {
-          defaultCatalogCalls += 1
+        if (authorization === 'Bearer codex-token-a')
           return heldDefaultCatalog.promise
-        }
         return Response.json({
           models: [{ slug: CODEX_MODEL, display_name: 'GPT-5.5' }],
         })
@@ -1028,21 +1022,17 @@ test('a Codex pool honours quota and still sends while a catalog refresh is held
   assert.equal(requests.length, 2, 'the tool result reached the provider')
   assert.ok(
     requests.every(
-      (request) => request.headers.authorization === 'Bearer codex-token-b',
+      (request) => request.headers.authorization === 'Bearer codex-token-a',
     ),
-    'the exhausted default account did not serve the request',
+    'the default account served the ordinary model and the spare was not used',
   )
   assert.match(JSON.stringify(requests[1]!.body), /echo:hi/)
-  await waitUntil(() => defaultCatalogCalls >= 1)
-  assert.ok(
-    defaultCatalogCalls >= 1,
-    'the held refresh belonged to the excluded account',
-  )
+  heldDefaultCatalog.settle(new Response('', { status: 503 }))
 })
 for (const mixed of [false, true]) {
   const scenario = mixed ? ' with Codex also signed in' : ''
   test(
-    'a default Claude pool sends while a quota-excluded cold account and npm are held' +
+    'a Claude turn sends while npm is held and a second account is connected' +
       scenario,
     async (t) => {
       const { ctx, harness } = await mountPlugin(
@@ -1145,13 +1135,13 @@ for (const mixed of [false, true]) {
         requests.every(
           (request) => request.headers.authorization === 'Bearer token-a',
         ),
-        'the qualifying account served; the excluded one was not made eligible',
+        'the default account served the ordinary model; the spare was not used',
       )
       assert.match(JSON.stringify(requests[1]!.body), /echo:hi/)
-      assert.ok(
-        usageAccounts.includes('Bearer token-a') &&
-          usageAccounts.includes('Bearer token-b'),
-        'quota was consulted for both accounts',
+      assert.equal(
+        usageAccounts.length,
+        0,
+        'no automatic pool consulted account quota',
       )
       assert.equal(versionCalls, 1)
       assert.equal(
@@ -1167,7 +1157,7 @@ for (const mixed of [false, true]) {
   )
 }
 
-test('a default Codex pool sends while a quota-excluded cold account catalog is held', async (t) => {
+test('a Codex turn sends through the default account without discovering a second account', async (t) => {
   const { ctx, harness } = await mountPlugin(t, ['codex'], { pool: true })
   await saveAccountSession('codex', 'default', {
     accessToken: 'codex-token-a',
@@ -1239,23 +1229,19 @@ test('a default Codex pool sends while a quota-excluded cold account catalog is 
     requests.every(
       (request) => request.headers.authorization === 'Bearer codex-token-a',
     ),
-    'the qualifying account served; the excluded one was not made eligible',
+    'the default account served the ordinary model; the spare was not used',
   )
   assert.match(JSON.stringify(requests[1]!.body), /echo:hi/)
-  assert.ok(
-    usageAccounts.includes('Bearer codex-token-a') &&
-      usageAccounts.includes('Bearer codex-token-b'),
-    'quota was consulted for both accounts',
+  assert.equal(
+    usageAccounts.length,
+    0,
+    'no automatic pool consulted account quota',
   )
-  await waitUntil(() => coldCatalogCalls >= 1)
-  assert.ok(
-    coldCatalogCalls >= 1,
-    'the excluded cold account still discovered behind the request',
-  )
+  assert.equal(coldCatalogCalls, 0, 'the second account was not discovered')
   heldCatalog.settle(new Response('', { status: 503 }))
 })
 
-test('cold Codex accounts with exhausted quota do not fall back to generation', async (t) => {
+test('an exhausted default Codex account fails without serving from the second account', async (t) => {
   const { harness } = await mountPlugin(t, ['codex'], { pool: true })
   for (const [key, accountId] of [
     ['default', 'acc_default'],
@@ -1268,25 +1254,19 @@ test('cold Codex accounts with exhausted quota do not fall back to generation', 
       expiresAt: Date.now() + 3_600_000,
     })
   }
-  const usageAccounts = new Set<string>()
-  let generationRequests = 0
+  const generationAccounts = new Set<string>()
   t.mock.method(
     globalThis,
     'fetch',
     async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       if (url === CODEX_API_URL) {
-        generationRequests += 1
-        return new Response(codexText('unexpected generation'), {
-          headers: { 'content-type': 'text/event-stream' },
-        })
+        generationAccounts.add(headerMap(init).authorization ?? '')
+        return new Response('Weekly usage limit exceeded', { status: 402 })
       }
       if (url.startsWith(CODEX_MODELS_URL))
         return Response.json({ models: [{ slug: CODEX_MODEL }] })
-      if (url.startsWith(CODEX_USAGE_URL)) {
-        usageAccounts.add(headerMap(init).authorization ?? '')
-        return codexUsage(100)
-      }
+      if (url.startsWith(CODEX_USAGE_URL)) return codexUsage(100)
       if (url.startsWith(CODEX_VERSION_URL))
         return Response.json({ version: '0.160.0' })
       throw new Error('unexpected request: ' + url)
@@ -1304,10 +1284,10 @@ test('cold Codex accounts with exhausted quota do not fall back to generation', 
   )
   await deadline(agent.whenIdle(), 5000, 'the exhausted Codex turn')
   assert.deepEqual(
-    usageAccounts,
-    new Set(['Bearer codex-token-default', 'Bearer codex-token-spare']),
+    generationAccounts,
+    new Set(['Bearer codex-token-default']),
+    'only the default account was asked; the spare never served',
   )
-  assert.equal(generationRequests, 0)
   const turn = agent.session
     .snapshotEvents()
     .findLast((event) => event.type === 'turn/end')

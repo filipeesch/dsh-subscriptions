@@ -12,7 +12,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import {
-  AccountPreferencesAdapter,
+  AccountGroupsAdapter,
   accountModelId,
 } from '../src/providers/account-preferences.js'
 import { ProviderSettingsStore } from '../src/provider-settings.js'
@@ -174,7 +174,7 @@ for (const mode of ['independent', 'pool', 'direct'] as const) {
         tiers: {},
         onWarn: () => {},
       })
-      const route = new AccountPreferencesAdapter({
+      const route = new AccountGroupsAdapter({
         provider: 'antigravity',
         adapter: raw,
         settings,

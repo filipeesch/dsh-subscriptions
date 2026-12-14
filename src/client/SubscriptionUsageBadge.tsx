@@ -39,7 +39,10 @@ import { UsageMeter } from './UsageMeter.js'
 import { UsageBar, hasMoney, windowTooltip } from './UsageBar.js'
 import { usageWindowLabel } from './UsageWindowRow.js'
 import { formatMoney } from './money-format.js'
-import { readAccountModelId } from '../providers/account-model.js'
+import {
+  readAccountModelId,
+  readAccountRouteId,
+} from '../providers/account-model.js'
 import { quotaPercent, quotaText, useQuotaClock } from './quota-display.js'
 import type { QuotaDisplayMode } from './usage-badge-preferences.js'
 import type {
@@ -128,22 +131,30 @@ export function pillAccountOf(d: ProviderUsageDisplay): AccountUsageDisplay {
   return d.accounts.find((a) => a.isDefault) ?? d.accounts[0]!
 }
 
+/** The provider part of a route: an account group is `<provider>~<key>`. */
+export function routeProvider(route: string): string {
+  return readAccountRouteId(route)?.provider ?? route
+}
+
 /**
- * The account the selected model belongs to: an account-scoped model id names
- * one, and an ordinary id follows the default account.
+ * The account the selection belongs to: an account group's route names one,
+ * and so does a legacy account-scoped model id; an ordinary selection follows
+ * the default account.
  */
 export function pillAccountFor(
   display: ProviderUsageDisplay,
   model: string | undefined,
+  route?: string,
 ): AccountUsageDisplay | undefined {
   const account =
-    model === undefined ? undefined : readAccountModelId(model)?.account
+    (route === undefined ? undefined : readAccountRouteId(route)?.account) ??
+    (model === undefined ? undefined : readAccountModelId(model)?.account)
   // A scoped account with no reading must hide the bar, never borrow the
   // default account's quota.
   if (account !== undefined) {
     return display.accounts.find((entry) => entry.key === account)
   }
-  // An ordinary model id follows the default account only. Grouping drops
+  // An ordinary selection follows the default account only. Grouping drops
   // accounts without readings, so "one reporting account" is not "one
   // configured account": a non-default survivor must not speak for the model.
   return display.accounts.find((entry) => entry.isDefault)
@@ -171,15 +182,16 @@ export function footerBar(
   displays: readonly ProviderUsageDisplay[],
   selection: { provider: string; model: string } | undefined,
 ): FooterBar {
-  const provider = selection?.provider
+  const route = selection?.provider
   const model = selection?.model
-  if (provider === undefined || model === undefined) return {}
+  if (route === undefined || model === undefined) return {}
+  const provider = routeProvider(route)
   if (!BAR_PROVIDERS.has(provider)) return {}
   const display = displays.find((entry) => entry.provider === provider)
   if (display === undefined) {
     return { name: (PROVIDER_NAMES as Record<string, string>)[provider] }
   }
-  const account = pillAccountFor(display, model)
+  const account = pillAccountFor(display, model, route)
   const window = account?.windows[0]
   if (account === undefined || window === undefined) {
     return { display, name: display.name }
@@ -498,7 +510,7 @@ export function retainSubscriptionSelection(
   current: ModelSelection | undefined,
 ): ModelSelection | undefined {
   return current !== undefined &&
-    Object.hasOwn(PROVIDER_NAMES, current.provider)
+    Object.hasOwn(PROVIDER_NAMES, routeProvider(current.provider))
     ? current
     : previous
 }
@@ -608,7 +620,8 @@ export function SubscriptionUsageBadge({
   const displayMode = useUsageBadgeMode()
   const quotaMode = useQuotaDisplayMode()
   useQuotaClock()
-  const current = selection?.provider
+  const current =
+    selection === undefined ? undefined : routeProvider(selection.provider)
   const badgeSelection = retainSubscriptionSelection(
     lastSubscription,
     selection,
@@ -874,7 +887,12 @@ export function SubscriptionUsageBadge({
   const collapsed =
     displayMode === 'always'
       ? rotatingDisplay(displays, current, rotation)
-      : collapsedDisplays(displays, badgeSelection?.provider)
+      : collapsedDisplays(
+          displays,
+          badgeSelection === undefined
+            ? undefined
+            : routeProvider(badgeSelection.provider),
+        )
   if (displayMode === 'hidden' || collapsed.length === 0) return seat
 
   // Model scope only while the pill shows the current model's provider;
@@ -891,7 +909,11 @@ export function SubscriptionUsageBadge({
   // In `always` mode the pill moves under the cursor, so an open dialog keeps
   // the provider that was showing when it opened instead of reordering live.
   const dialogProvider =
-    open && displayMode === 'always' ? dialogLead : badgeSelection?.provider
+    open && displayMode === 'always'
+      ? dialogLead
+      : badgeSelection === undefined
+        ? undefined
+        : routeProvider(badgeSelection.provider)
   const dialogModel =
     open && displayMode === 'always'
       ? dialogLead === current

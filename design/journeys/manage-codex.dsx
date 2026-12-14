@@ -1,14 +1,14 @@
 <Journey id="manage-codex" start="subscriptions" breakpoint="mobile">
-  <ExpectVisible target="codex-detail" visible={false} />
+  <ExpectVisible target="codex" visible={true} />
+  <ExpectVisible target="codex-manager" visible={false} />
   <Tap target="codex" />
   <ExpectVisible target="codex-detail" visible={true} />
-  <ExpectVisible target="codex-manager" visible={false} />
   <Tap target="codex-manage" />
   <ExpectVisible target="codex-manager" visible={true} />
   <Type target="codex-alias" value="Demo" />
   <ExpectValue target="codex-alias" value="Demo" />
   <ExpectVisible target="codex-pool-options" visible={false} />
-  <Tap target="codex-pool-models" />
+  <Tap target="codex-pool" />
   <ExpectVisible target="codex-pool-options" visible={true} />
   <Tap target="codex-manager-cancel" />
   <ExpectVisible target="codex-manager" visible={false} />

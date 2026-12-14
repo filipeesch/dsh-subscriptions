@@ -9,6 +9,39 @@
 /** Prefix that marks an account-scoped model id. */
 export const ACCOUNT_MODEL_PREFIX = '~account:'
 
+/** Separates a provider route from the account its group serves. */
+export const ACCOUNT_ROUTE_SEPARATOR = '~'
+
+/**
+ * The route identity of one non-default account's picker group:
+ * `<provider>~<encodeURIComponent(accountKey)>`. Built from the stable store
+ * key, never from the alias, so renaming an account never moves its group.
+ */
+export function accountRouteId(provider: string, account: string): string {
+  return `${provider}${ACCOUNT_ROUTE_SEPARATOR}${encodeURIComponent(account)}`
+}
+
+/**
+ * Read the provider and account out of an account route id. Returns undefined
+ * for a bare provider route and for a malformed one, so callers can fall back
+ * to the provider's default account instead of inventing one.
+ */
+export function readAccountRouteId(
+  route: string,
+): { provider: string; account: string } | undefined {
+  const at = route.indexOf(ACCOUNT_ROUTE_SEPARATOR)
+  if (at <= 0) return undefined
+  const provider = route.slice(0, at)
+  try {
+    const account = decodeURIComponent(route.slice(at + 1))
+    if (!account || accountRouteId(provider, account) !== route)
+      return undefined
+    return { provider, account }
+  } catch {
+    return undefined
+  }
+}
+
 /** Build the account-scoped id of one account's model. */
 export function accountModelId(account: string, model: string): string {
   return `${ACCOUNT_MODEL_PREFIX}${encodeURIComponent(account)}:${encodeURIComponent(model)}`

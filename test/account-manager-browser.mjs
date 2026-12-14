@@ -1,8 +1,10 @@
-// Optional standalone UI check. No live server or real account settings used.
-// PLAYWRIGHT_PATH=/path/to/playwright node test/account-manager-browser.mjs
+// Optional standalone UI check and capture for the account rows, the Manage
+// dialog, and the provider-wide settings panel. No live server or real account
+// settings are used.
+// PLAYWRIGHT_PATH=/path/to/playwright-core node test/account-manager-browser.mjs
 import assert from 'node:assert/strict'
-import { readdir, mkdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { mkdir, readdir } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 const dependencies = await readdir('node_modules/.pnpm')
 const packagePath = (name) =>
@@ -28,456 +30,282 @@ const result = await build({
   write: false,
 })
 const code = result.output.find((file) => file.type === 'chunk').code
+const outDir = resolve(process.env.CAPTURE_DIR ?? '.cache/apply-captures')
+await mkdir(outDir, { recursive: true })
 const browser = await chromium.launch({
   headless: true,
   ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
     ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
     : {}),
 })
-try {
-  const page = await browser.newPage({ viewport: { width: 900, height: 900 } })
-  const errors = []
-  page.on('pageerror', (error) => errors.push(error.message))
-  await page.setContent(
-    `<style>:root{--dsw-alias-border-l2:#dedee6;--dsw-alias-bg-layer-1:#fff;--dsw-alias-label-primary:#20212b;--dsw-alias-label-tertiary:#626575;--dsw-alias-state-error-primary:#b42318}body{background:#f4f5f9;font:14px system-ui}dialog::backdrop{background:#10132966}input[type=checkbox]{accent-color:#5369dc}</style><div id="root"></div>`,
+const TOKENS = `
+:root {
+  --dsw-alias-label-primary: #20212b;
+  --dsw-alias-label-secondary: #444654;
+  --dsw-alias-label-primary-foreground: #ffffff;
+  --dsw-alias-label-tertiary: #626575;
+  --dsw-alias-border-l1: #e8e9f0;
+  --dsw-alias-border-l2: #dedee6;
+  --dsw-alias-border-l3: #d2d3dc;
+  --dsw-alias-border-l4: #c6c7d2;
+  --dsw-alias-bg-layer-1: #ffffff;
+  --dsw-alias-bg-layer-2: #f7f7fa;
+  --dsw-alias-bg-layer-3: #ffffff;
+  --dsw-alias-bg-skeleton: #f0f1f5;
+  --dsw-alias-settings-card-fill: #ffffff;
+  --dsw-alias-settings-card-stroke: #e3e4ea;
+  --dsw-alias-state-warn-label: #b54708;
+  --dsw-alias-state-error-primary: #b42318;
+  --dsw-alias-state-business-primary: #5369dc;
+  --dsw-alias-brand-primary: #5369dc;
+  --dsw-alias-button-primary-fill: #20212b;
+  --dsw-alias-button-primary-hover: #3a3c4a;
+  --dsw-alias-interactive-bg-hover: #f0f1f5;
+  --dsw-alias-interactive-bg-active: #e8e9f0;
+  --dsw-alias-bg-mask-1: #0006;
+  --dsw-elevation-prominent: 0 20px 70px #0004;
+  --dsw-focus-ring-width: 2px;
+  --dsw-focus-ring-color: #5369dc;
+  --dsw-radius-sm: 6px;
+  --dsw-radius-md: 8px;
+  --dsw-radius-lg: 16px;
+  --dsw-radius-xl: 20px;
+  --dsw-radius-panel: 16px;
+}
+body[data-ds-dark-theme] {
+  --dsw-alias-label-primary: #f2f2f5;
+  --dsw-alias-label-secondary: #c9cad6;
+  --dsw-alias-label-primary-foreground: #15161c;
+  --dsw-alias-label-tertiary: #a0a2b0;
+  --dsw-alias-border-l1: #2c2e3a;
+  --dsw-alias-border-l2: #3a3c4a;
+  --dsw-alias-border-l3: #444656;
+  --dsw-alias-border-l4: #505266;
+  --dsw-alias-bg-layer-1: #15161c;
+  --dsw-alias-bg-layer-2: #1c1d25;
+  --dsw-alias-bg-layer-3: #24252f;
+  --dsw-alias-bg-skeleton: #24252f;
+  --dsw-alias-settings-card-fill: #1c1d25;
+  --dsw-alias-settings-card-stroke: #333544;
+  --dsw-alias-state-warn-label: #f0b04c;
+  --dsw-alias-state-error-primary: #f07a70;
+  --dsw-alias-state-business-primary: #8f9bf5;
+  --dsw-alias-brand-primary: #8f9bf5;
+  --dsw-alias-button-primary-fill: #f2f2f5;
+  --dsw-alias-button-primary-hover: #d7d8e2;
+  --dsw-alias-interactive-bg-hover: #24252f;
+  --dsw-alias-interactive-bg-active: #2c2e3a;
+  --dsw-alias-bg-mask-1: #000a;
+}
+body { margin: 0; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: 14px system-ui; }
+dialog::backdrop { background: var(--dsw-alias-bg-mask-1); }
+`
+const newPage = async ({ width, height, theme, locale = 'en' }) => {
+  const page = await browser.newPage({ viewport: { width, height } })
+  page.on('pageerror', (error) => {
+    throw error
+  })
+  await page.setContent(`<style>${TOKENS}</style><div id="root"></div>`)
+  await page.evaluate(
+    ({ dark, lang }) => {
+      document.body.toggleAttribute('data-ds-dark-theme', dark)
+      window.__fixtureLocale = lang
+    },
+    { dark: theme === 'dark', lang: locale },
   )
   await page.addScriptTag({ content: code })
-  const open = async () => {
-    await page.getByRole('button', { name: 'Manage', exact: true }).click()
-    await page.getByRole('dialog').waitFor()
-  }
-  await open()
-  const personal = page.getByRole('group', {
-    name: 'personal@example.com',
-    exact: true,
-  })
-  assert.equal(
-    await personal.getByLabel('Include in the LLM account pool').isChecked(),
-    true,
+  await page.locator('.dsh-subscriptions-settings').waitFor()
+  return page
+}
+const usageCalls = (page) =>
+  page.evaluate(() =>
+    window.calls
+      .filter((call) => call.endpoint.endsWith('.usage'))
+      .map((call) => call.payload.account),
   )
-  assert.equal(
-    await personal.getByLabel('Show an independent entry').isChecked(),
-    false,
+const assertNoOverflow = async (page, label) => {
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1,
   )
-  await personal.getByLabel('Alias (optional)').fill('Personal')
-  await personal.getByLabel('Include in the LLM account pool').uncheck()
-  await personal.getByLabel('Show an independent entry').check()
-  await personal.locator('summary').click()
-  await personal.getByRole('button', { name: 'Clear selection' }).click()
-  await page.evaluate(() => {
-    window.settings.visibleModels = ['new-model']
-    window.failSave = true
-  })
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page
-    .getByRole('alert')
-    .filter({ hasText: 'Simulated save failure' })
-    .waitFor()
-  assert.equal(
-    await personal.getByLabel('Alias (optional)').inputValue(),
-    'Personal',
-  )
-  await page.evaluate(() => {
-    window.failSave = false
-  })
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.deepEqual(await page.evaluate(() => window.saved[0]), {
-    visibleModels: ['new-model'],
-    accounts: {
-      personal: {
-        alias: 'Personal',
-        poolEnabled: false,
-        independentEntry: true,
-        poolModels: [],
-      },
-    },
-  })
-  assert.equal(
-    await page
-      .getByRole('button', { name: 'Manage', exact: true })
-      .evaluate((el) => el === document.activeElement),
-    true,
-  )
-  await open()
-  await page.keyboard.press('Escape')
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.equal(
-    await page
-      .getByRole('button', { name: 'Manage', exact: true })
-      .evaluate((el) => el === document.activeElement),
-    true,
-  )
-  await open()
-  await personal.locator('summary').click()
-  await personal.getByLabel('Allow all models').check()
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.equal(
-    await page.evaluate(
-      () => 'poolModels' in window.saved[1].accounts.personal,
-    ),
-    false,
-  )
-  await open()
-  await personal.locator('summary').click()
-  await personal.getByLabel('Beta', { exact: true }).uncheck()
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.deepEqual(
-    await page.evaluate(() => window.saved[2].accounts.personal.poolModels),
-    ['alpha'],
-  )
-  // One Save submits the model draft (visibility, effort, context, tools) with the account edits.
-  await open()
-  const editor = page
-    .getByRole('heading', { name: 'Edit model list' })
-    .locator('..')
-  assert.equal(
-    await page.getByRole('button', { name: 'Save changes' }).count(),
-    1,
-    'a single Save button',
-  )
-  assert.equal(
-    await page.getByRole('button', { name: 'Save changes' }).isDisabled(),
-    true,
-  )
-  await editor.getByLabel('Alpha', { exact: true }).check()
-  await page.getByLabel('Alpha Default reasoning effort').selectOption('high')
-  await page.getByLabel('Alpha Context (tokens)').fill('abc')
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByRole('alert').filter({ hasText: 'Alpha' }).waitFor()
-  assert.equal(
-    await page.getByRole('dialog').count(),
-    1,
-    'an invalid context keeps the dialog open',
-  )
-  await page.getByLabel('Alpha Context (tokens)').fill('300000')
-  await personal.getByLabel('Alias (optional)').fill('Merged')
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.deepEqual(await page.evaluate(() => window.efforts), [
-    { provider: 'codex', model: 'alpha', effort: 'high' },
-  ])
-  assert.deepEqual(await page.evaluate(() => window.saved[3]), {
-    visibleModels: ['new-model', 'alpha'],
-    contextWindows: { alpha: 300000 },
-    accounts: {
-      personal: {
-        alias: 'Merged',
-        poolEnabled: false,
-        independentEntry: true,
-        poolModels: ['alpha'],
-      },
-    },
-  })
-  await open()
-  await editor.getByLabel('Beta', { exact: true }).check()
-  await page.getByRole('button', { name: 'Cancel' }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.equal(
-    await page.evaluate(() => window.saved.length),
-    4,
-    'Cancel discards the model draft',
-  )
-  // The prompt-cache TTL picker is Claude-only; its choice rides the same Save.
-  assert.equal(
-    await page.getByLabel('Prompt cache lifetime').count(),
-    0,
-    'the Codex dialog has no TTL picker',
-  )
-  await page.evaluate(() => {
-    window.provider = 'claude'
-  })
-  await open()
-  const ttl = page.getByLabel('Prompt cache lifetime')
-  assert.deepEqual(
-    await ttl
-      .locator('option')
-      .evaluateAll((options) =>
-        options.map((option) => [option.value, option.textContent]),
+  assert.equal(overflow, false, `no horizontal scroll: ${label}`)
+}
+const assertTargets = async (page, label) => {
+  const small = await page.evaluate(() => {
+    const roots = [
+      ...document.querySelectorAll(
+        '.dsh-subscriptions-settings, dialog.dsh-subscription-manager',
       ),
-    [
-      ['', 'Follow config'],
-      ['5m', '5 minutes'],
-      ['1h', '1 hour'],
-    ],
-  )
-  assert.equal(
-    await ttl.inputValue(),
-    '',
-    'absent stored value follows the config',
-  )
-  assert.equal(
-    await page.getByRole('button', { name: 'Save changes' }).isDisabled(),
-    true,
-    'an untouched picker does not enable Save',
-  )
-  await ttl.selectOption('1h')
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.equal(await page.evaluate(() => window.saved[4].promptCacheTtl), '1h')
-  await open()
-  assert.equal(
-    await page.getByLabel('Prompt cache lifetime').inputValue(),
-    '1h',
-    'reopening shows the saved value',
-  )
-  await page.getByLabel('Prompt cache lifetime').selectOption('')
-  await page.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.equal(
-    await page.evaluate(() => 'promptCacheTtl' in window.saved[5]),
-    false,
-    'Follow config clears the stored override',
-  )
-  await page.evaluate(() => {
-    window.provider = 'codex'
-  })
-  // Subagent defaults share Save/Cancel and survive a capability change.
-  await open()
-  const speed = page.getByLabel('Alpha Subagent default speed', { exact: true })
-  assert.equal(await speed.inputValue(), 'standard')
-  assert.equal(
-    await page
-      .getByLabel('Beta Subagent default speed', { exact: true })
-      .count(),
-    0,
-  )
-  await speed.selectOption('fast')
-  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await open()
-  assert.equal(await speed.inputValue(), 'standard')
-  await speed.selectOption('fast')
-  await page.evaluate(() => {
-    window.failSave = true
-  })
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await page
-    .getByRole('alert')
-    .filter({ hasText: 'Simulated save failure' })
-    .waitFor()
-  assert.equal(await speed.inputValue(), 'fast')
-  await page.evaluate(() => {
-    window.failSave = false
-  })
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.deepEqual(await page.evaluate(() => window.settings.subagentSpeeds), {
-    alpha: 'fast',
-  })
-  await page.evaluate(() => {
-    window.supportsFast = false
-  })
-  await open()
-  assert.equal(
-    await speed.inputValue(),
-    'fast',
-    'saved preference survives a catalog capability change',
-  )
-  assert.equal(
-    await speed.locator('option[value="fast"]').getAttribute('disabled'),
-    '',
-  )
-  await speed.selectOption('standard')
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.deepEqual(await page.evaluate(() => window.settings.subagentSpeeds), {
-    alpha: 'standard',
-  })
-  // Empty catalogs explain their cause and keep pre-login settings usable.
-  const settingsBeforeEmpty = await page.evaluate(() => window.settings)
-  const close = async () => {
-    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await page.getByRole('dialog').waitFor({ state: 'detached' })
-  }
-  await page.evaluate(() => {
-    window.models = []
-    window.accounts = []
-    window.settings = { visibleModels: [] }
-  })
-  await open()
-  await editor
-    .getByText(
-      'No connected accounts. Connect one on the provider card first.',
-      {
-        exact: true,
-      },
-    )
-    .waitFor()
-  assert.equal(
-    await editor.getByRole('textbox', { name: 'Filter models' }).count(),
-    0,
-  )
-  assert.equal(
-    await editor.getByRole('button', { name: 'Select all' }).count(),
-    0,
-  )
-  assert.equal(
-    await editor.getByRole('button', { name: 'Clear selection' }).count(),
-    0,
-  )
-  await editor
-    .getByLabel('Automatically show all models, including new models', {
-      exact: true,
-    })
-    .check()
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.equal(
-    await page.evaluate(() => window.settings.visibleModels),
-    undefined,
-  )
-  await page.evaluate(() => {
-    window.provider = 'claude'
-    window.settings = {}
-  })
-  await open()
-  await page
-    .getByLabel('Prompt cache lifetime', { exact: true })
-    .selectOption('1h')
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.equal(await page.evaluate(() => window.settings.promptCacheTtl), '1h')
-  await page.evaluate(() => {
-    window.provider = 'codex'
-    window.settings = {}
-    window.accounts = [{ key: 'a', label: 'A', models: [], unavailable: true }]
-  })
-  await open()
-  await editor
-    .getByText(
-      'Model discovery failed or timed out. Use Refresh to try again.',
-      {
-        exact: true,
-      },
-    )
-    .waitFor()
-  await page.evaluate(() => {
-    window.accounts = [{ key: 'a', label: 'A', models: [] }]
-  })
-  await editor.getByRole('button', { name: 'Refresh', exact: true }).click()
-  await editor
-    .getByText('This provider reports no models.', { exact: true })
-    .waitFor()
-  assert.equal(
-    await editor.getByText('No model matches “”.', { exact: true }).count(),
-    0,
-  )
-  await close()
-  // A saved speed alone keeps its undiscovered model row editable.
-  await page.evaluate(() => {
-    window.accounts = []
-    window.settings = { subagentSpeeds: { 'saved-codex': 'fast' } }
-  })
-  await open()
-  const savedSpeed = page.getByLabel('saved-codex Subagent default speed', {
-    exact: true,
-  })
-  assert.equal(await savedSpeed.inputValue(), 'fast')
-  await savedSpeed.selectOption('standard')
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  assert.deepEqual(await page.evaluate(() => window.settings.subagentSpeeds), {
-    'saved-codex': 'standard',
-  })
-  await open()
-  await editor
-    .getByRole('textbox', { name: 'Filter models' })
-    .fill('absent-model')
-  await editor
-    .getByText('No model matches “absent-model”.', { exact: true })
-    .waitFor()
-  await close()
-  await page.evaluate((settings) => {
-    delete window.models
-    delete window.accounts
-    delete window.provider
-    window.settings = settings
-  }, settingsBeforeEmpty)
-  await page.evaluate(() => {
-    window.supportsFast = true
-  })
-  await open()
-  await personal.locator('summary').click()
-  await mkdir('output', { recursive: true })
-  await page.setViewportSize({ width: 900, height: 1100 })
-  // Capture the final healthy bilingual preview after the interaction checks.
-  for (let i = 0; i < 25; i++) {
-    await page.keyboard.press('Tab')
-    assert.equal(
-      await page.evaluate(
-        () =>
-          document.activeElement === document.body ||
-          document.querySelector('dialog').contains(document.activeElement),
-      ),
-      true,
-    )
-  }
-  await page.setViewportSize({ width: 360, height: 720 })
-  assert.equal(
-    await page
-      .getByRole('dialog')
-      .evaluate((el) => el.scrollWidth <= el.clientWidth),
-    true,
-  )
-  await page.keyboard.press('Escape')
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  await page.evaluate(() => {
-    window.locale = 'zh'
-  })
-  await open()
-  await page
-    .getByRole('heading', { name: '管理 Codex (ChatGPT) 账号' })
-    .waitFor()
-  assert.equal(
-    await page
-      .getByRole('dialog')
-      .evaluate((el) => el.scrollWidth <= el.clientWidth),
-    true,
-  )
-  await page.keyboard.press('Escape')
-  await page.getByRole('dialog').waitFor({ state: 'detached' })
-  await page.evaluate(() => {
-    window.preview = true
-    window.settings = {
-      subagentSpeeds: { alpha: 'fast' },
-      accounts: {
-        personal: {
-          alias: '个人账号',
-          poolEnabled: true,
-          independentEntry: false,
-        },
-        work: {
-          alias: '工作专用',
-          poolEnabled: false,
-          independentEntry: true,
-          poolModels: ['gpt-5.4'],
-        },
-      },
+    ]
+    const targets = []
+    for (const root of roots) {
+      for (const element of root.querySelectorAll(
+        'button, summary, input:not([type=checkbox]), select, label',
+      )) {
+        if (element.tagName === 'LABEL') {
+          if (!element.querySelector(':scope > input[type="checkbox"]'))
+            continue
+        }
+        const rect = element.getBoundingClientRect()
+        if (rect.width === 0 || rect.height === 0) continue
+        const dialog = element.closest('dialog')
+        if (dialog !== null && !dialog.open) continue
+        if (rect.height < 43.5)
+          targets.push({
+            tag: element.tagName,
+            text: element.textContent?.trim().slice(0, 40),
+            height: rect.height,
+          })
+      }
     }
+    return targets
   })
-  await page.setViewportSize({ width: 900, height: 1100 })
-  await open()
-  await personal.locator('summary').click()
-  await page.screenshot({ path: 'output/account-manager-preview.png' })
-  const chineseSpeed = page.getByLabel('Alpha 子代理默认速度', { exact: true })
-  await chineseSpeed.scrollIntoViewIfNeeded()
-  assert.equal(await chineseSpeed.inputValue(), 'fast')
-  await page.screenshot({ path: 'output/subagent-speed-desktop.png' })
-  await page.setViewportSize({ width: 360, height: 720 })
-  await chineseSpeed.scrollIntoViewIfNeeded()
-  assert.equal(
-    await page
-      .getByRole('dialog')
-      .evaluate((el) => el.scrollWidth <= el.clientWidth),
-    true,
+  assert.deepEqual(small, [], `44 px targets: ${label}`)
+}
+const shot = async (page, name) => {
+  await page.screenshot({
+    path: join(outDir, name),
+    fullPage: false,
+  })
+}
+try {
+  for (const [width, height] of [
+    [390, 900],
+    [768, 1000],
+    [1280, 1000],
+  ]) {
+    for (const theme of ['light', 'dark']) {
+      const label = `${width}-${theme}`
+      const page = await newPage({ width, height, theme })
+      const accountRows = page.getByRole('button', {
+        name: /^Claude · /,
+      })
+      assert.equal(await accountRows.count(), 2, 'two visible account rows')
+      assert.match(
+        await page.locator('.dsh-subscriptions-settings').innerText(),
+        /2 accounts connected · each has its own group in the model picker/,
+      )
+      assert.deepEqual(
+        await usageCalls(page),
+        [],
+        'no usage read while collapsed',
+      )
+      await assertTargets(page, `collapsed ${label}`)
+      await assertNoOverflow(page, `collapsed ${label}`)
+      await shot(page, `roster-${label}.png`)
+
+      await page.getByRole('button', { name: /^Claude · Work/ }).click()
+      await page.getByText('Weekly').first().waitFor()
+      assert.deepEqual(await usageCalls(page), ['work'], 'only Work was read')
+      await assertNoOverflow(page, `work-open ${label}`)
+      await shot(page, `work-open-${label}.png`)
+
+      await page.getByRole('button', { name: 'Manage', exact: true }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByText('Manage Claude · Work').waitFor()
+      await dialog.getByRole('button', { name: 'Save account' }).waitFor()
+      assert.equal(
+        await dialog.getByRole('button', { name: 'Save account' }).isDisabled(),
+        true,
+        'a clean account form cannot save',
+      )
+      await assertTargets(page, `manage ${label}`)
+      await assertNoOverflow(page, `manage ${label}`)
+      await shot(page, `manage-work-${label}.png`)
+
+      await dialog.getByLabel('Account name').fill('Trabalho')
+      await dialog.getByText('Unsaved changes to Trabalho').waitFor()
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(
+        await page.evaluate(() => window.saved),
+        [],
+        'Cancel wrote nothing',
+      )
+
+      await page.getByRole('button', { name: 'Manage', exact: true }).click()
+      const dialog2 = page.getByRole('dialog')
+      await dialog2.getByText('Manage Claude · Work').waitFor()
+      await dialog2.getByText('Advanced · Automatic account pool').click()
+      await dialog2.getByText('Separate from the picker').waitFor()
+      await assertTargets(page, `manage-pool ${label}`)
+      await shot(page, `manage-work-pool-${label}.png`)
+      await dialog2.getByLabel('Account name').fill('Trabalho')
+      await dialog2.getByRole('button', { name: 'Save account' }).click()
+      await dialog2.waitFor({ state: 'detached' })
+      const saved = await page.evaluate(() => window.saved)
+      assert.equal(saved.length, 1, 'one save wrote one settings document')
+      assert.equal(saved[0].accounts.work.alias, 'Trabalho')
+      assert.deepEqual(saved[0].accounts.personal, {
+        entryModels: ['claude-sonnet-4-8'],
+      })
+
+      await page
+        .getByRole('button', {
+          name: 'Provider settings · All Claude accounts',
+        })
+        .click()
+      await page.getByText('These apply to every Claude account').waitFor()
+      await page.getByText('Edit model list').waitFor()
+      await assertTargets(page, `provider-settings ${label}`)
+      await assertNoOverflow(page, `provider-settings ${label}`)
+      await shot(page, `provider-settings-${label}.png`)
+
+      await page
+        .getByRole('button', { name: 'Add account', exact: true })
+        .click()
+      const addDialog = page.getByRole('dialog')
+      await addDialog.getByText('Add a Claude account').waitFor()
+      assert.ok(
+        await addDialog
+          .getByRole('button', { name: 'Import Claude Code' })
+          .isVisible(),
+        'the Claude Code import path stays reachable',
+      )
+      await assertTargets(page, `add-account ${label}`)
+      await shot(page, `add-account-${label}.png`)
+      await addDialog.getByRole('button', { name: 'Cancel' }).click()
+      await addDialog.waitFor({ state: 'detached' })
+
+      if (theme === 'light' && width === 390) {
+        await page.evaluate(() => {
+          window.catalogUnavailable = true
+        })
+        await page.getByRole('button', { name: /^Claude · Work/ }).click()
+        await page.getByRole('button', { name: /^Claude · Work/ }).click()
+        await page.getByText('Model list unavailable').waitFor()
+        assert.ok(
+          await page
+            .getByRole('button', { name: 'Retry reading models' })
+            .isVisible(),
+        )
+        await shot(page, `catalog-unavailable-${label}.png`)
+      }
+      await page.close()
+    }
+  }
+
+  // Chinese rendering check of the row and the Manage dialog.
+  const zhPage = await newPage({
+    width: 390,
+    height: 900,
+    theme: 'light',
+    locale: 'zh',
+  })
+  await zhPage.getByRole('button', { name: /^Claude · Work/ }).click()
+  await zhPage.getByText('每周').first().waitFor()
+  await zhPage.getByRole('button', { name: '管理', exact: true }).click()
+  const zhDialog = zhPage.getByRole('dialog')
+  await zhDialog.getByText('管理 Claude · Work').waitFor()
+  assert.match(
+    await zhDialog.innerText(),
+    /选择器中的模型/,
+    'the Manage dialog renders Chinese copy',
   )
-  await page.screenshot({ path: 'output/subagent-speed-mobile.png' })
-  assert.deepEqual(errors, [])
-  console.log(
-    'Account-manager browser checks passed: defaults, strict selection, failed-save retry, fresh-settings merge, independent subagent speed, capability loss, empty-catalog reasons, pre-login settings, saved-only subagent models, Claude-only TTL picker, bilingual copy, Escape/focus containment and restoration, responsive width.',
-  )
+  await assertNoOverflow(zhPage, 'zh manage')
+  await assertTargets(zhPage, 'zh manage')
+  await shot(zhPage, 'manage-work-390-light-zh.png')
+  await zhPage.close()
+  console.log('account manager browser check passed; captures in', outDir)
 } finally {
   await browser.close()
 }

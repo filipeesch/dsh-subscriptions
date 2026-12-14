@@ -2,6 +2,7 @@ import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
+  LlmProviderInfo,
   LlmResolvedModelInfo,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
@@ -19,10 +20,26 @@ import { streamAccountWithReplay } from './replay.js'
 import {
   ACCOUNT_MODEL_PREFIX,
   accountModelId,
+  accountRouteId,
   readAccountModelId,
+  readAccountRouteId,
 } from './account-model.js'
 
-export { ACCOUNT_MODEL_PREFIX, accountModelId } from './account-model.js'
+export {
+  ACCOUNT_MODEL_PREFIX,
+  accountModelId,
+  accountRouteId,
+  readAccountModelId,
+  readAccountRouteId,
+} from './account-model.js'
+
+/** One connected account as the route layer sees it. */
+export interface AccountInfo {
+  /** Stable store key; the account's group route is built from it. */
+  key: string
+  /** Display identity (e-mail or login), the fallback group title. */
+  label: string
+}
 
 export function parseAccountModelId(
   id: string,
@@ -33,6 +50,7 @@ export function parseAccountModelId(
   throw new LlmError('Invalid independent account model id', 'NO_ADAPTER')
 }
 
+/** Whether the account's pool membership admits `model` (absent means every model). */
 export function accountAllowsPool(
   preferences: AccountPreferences | undefined,
   model: string,
@@ -42,18 +60,51 @@ export function accountAllowsPool(
     (preferences?.poolModels?.includes(model) ?? true)
   )
 }
+
+/**
+ * Whether the account's picker group admits `model` (absent means every
+ * model). Separate from {@link accountAllowsPool}: the picker selection never
+ * changes which models an account may serve a configured pool.
+ */
+export function accountAllowsEntry(
+  preferences: AccountPreferences | undefined,
+  model: string,
+): boolean {
+  return preferences?.entryModels?.includes(model) ?? true
+}
+
 interface Options {
   provider: ProviderId
   adapter: AccountAwareAdapter
   settings: ProviderSettingsStore
-  accounts: () => Promise<readonly { key: string; label: string }[]>
+  accounts: () => Promise<readonly AccountInfo[]>
+  /** Key the bare provider route serves; the first listed account when omitted. */
+  defaultAccount?: () => Promise<string | undefined>
   pool: () => PoolAdapter | undefined
   /** Per-account discovery bound (defaults to {@link DISCOVERY_TIMEOUT_MS}; tests shorten it). */
   discoveryTimeoutMs?: number
 }
 
-/** Keeps the registered route separate from raw adapters and pool member seams. */
-export class AccountPreferencesAdapter extends LlmAdapter {
+/** Which of the account's preferences decide whether a model may travel. */
+type RoutePurpose = 'entry' | 'pool'
+
+/**
+ * One registered adapter for a provider's accounts. The route argument decides
+ * the account: the bare provider id serves the default account (and keeps the
+ * configured pools), and `<provider>~<key>` serves exactly one other account.
+ * There is no failover between accounts: an unavailable account fails the
+ * request instead of borrowing another account's quota.
+ *
+ * `providerInfo` is synchronous, so route titles come from the account snapshot
+ * left by {@link refreshRoutes}; call it before `handle.replace` so the host
+ * reads the current titles and query string.
+ */
+export class AccountGroupsAdapter extends LlmAdapter {
+  private known: AccountInfo[] = []
+  private knownDefault: string | undefined
+  private refreshSeq = 0
+  private appliedSeq = 0
+
   constructor(private readonly options: Options) {
     super()
   }
@@ -104,12 +155,14 @@ export class AccountPreferencesAdapter extends LlmAdapter {
   private async requireAccount(
     account: string,
     model: string,
-    independent: boolean,
-  ): Promise<void> {
+    purpose: RoutePurpose = 'entry',
+  ): Promise<AccountInfo> {
+    const accounts = await this.options.accounts()
+    const info = accounts.find((entry) => entry.key === account)
     if (
-      !(await this.options.accounts()).some((entry) => entry.key === account) ||
-      (independent
-        ? this.preference(account)?.independentEntry !== true
+      info === undefined ||
+      (purpose === 'entry'
+        ? !accountAllowsEntry(this.preference(account), model)
         : !accountAllowsPool(this.preference(account), model)) ||
       !(await this.serves(account, model))
     ) {
@@ -118,23 +171,90 @@ export class AccountPreferencesAdapter extends LlmAdapter {
         'NO_ADAPTER',
       )
     }
+    return info
   }
-  private async fallback(model: string): Promise<string> {
-    for (const { key } of await this.options.accounts()) {
-      if (!accountAllowsPool(this.preference(key), model)) continue
-      try {
-        await this.requireAccount(key, model, false)
-        return key
-      } catch {
-        /* unavailable catalog */
-      }
+  /** The key the bare provider route serves. */
+  private async defaultKey(): Promise<string | undefined> {
+    const accounts = await this.options.accounts()
+    const key =
+      (await this.options.defaultAccount?.()) ?? accounts[0]?.key ?? undefined
+    return key === undefined
+      ? undefined
+      : accounts.find((entry) => entry.key === key)?.key
+  }
+  /** The account a route serves, or undefined for an unknown or removed route. */
+  private async routeAccount(route: string): Promise<AccountInfo | undefined> {
+    const accounts = await this.options.accounts()
+    const parsed = readAccountRouteId(route)
+    if (parsed !== undefined) {
+      if (parsed.provider !== this.options.provider) return undefined
+      // A default change moves the bare provider id to the new default: the
+      // old default's own group is gone and no other account speaks for it.
+      if (parsed.account === (await this.defaultKey())) return undefined
+      return accounts.find((entry) => entry.key === parsed.account)
     }
-    throw new LlmError(
-      `No eligible account for ${this.options.provider}/${model}`,
-      'NO_ADAPTER',
-    )
+    if (route !== this.options.provider) return undefined
+    const key = await this.defaultKey()
+    return key === undefined
+      ? undefined
+      : accounts.find((entry) => entry.key === key)
   }
-  /** Pool-only facade: explicit families/tiers must obey the same policy as auto pools. */
+  /**
+   * The route set the current accounts require: the bare provider route for
+   * zero or one account, then one route per non-default account. An account
+   * whose picker selection is saved empty has no group, so its route is left
+   * out. The default account's own route is never listed separately: the bare
+   * provider id serves it, which keeps sessions saved before a default change
+   * pointing at whatever account is the default now.
+   */
+  routes(): string[] {
+    const provider = this.options.provider
+    const accounts = this.known
+    if (accounts.length <= 1) return [provider]
+    const defaultKey = this.knownDefault ?? accounts[0]!.key
+    const routes: string[] = [provider]
+    for (const account of accounts) {
+      if (account.key === defaultKey) continue
+      if (this.preference(account.key)?.entryModels?.length === 0) continue
+      routes.push(accountRouteId(provider, account.key))
+    }
+    return routes
+  }
+  /**
+   * Read the accounts and their default, then answer the route set. Callers run
+   * this before `handle.replace` so {@link providerInfo} sees current titles and
+   * the host re-lists the picker from the new routes.
+   */
+  async refreshRoutes(): Promise<string[]> {
+    const seq = ++this.refreshSeq
+    const accounts = [...(await this.options.accounts())]
+    const defaultKey = await this.options.defaultAccount?.()
+    // Apply every successful read in start order. An older read that finishes
+    // while a newer one is still running keeps the snapshot current; a newer
+    // read that throws leaves that older snapshot standing. A read older than
+    // one already applied never overwrites it.
+    if (seq <= this.appliedSeq) return this.routes()
+    this.appliedSeq = seq
+    this.known = accounts
+    this.knownDefault = defaultKey ?? accounts[0]?.key
+    return this.routes()
+  }
+  /** Accounts in the last applied route computation. */
+  accountCount(): number {
+    return this.known.length
+  }
+  override providerInfo(route: string): LlmProviderInfo {
+    const base = this.options.adapter.providerInfo(this.options.provider)
+    if (this.known.length <= 1) return { ...base, id: route }
+    const key =
+      readAccountRouteId(route)?.account ??
+      this.knownDefault ??
+      this.known[0]!.key
+    const label = this.known.find((entry) => entry.key === key)?.label ?? key
+    const alias = this.preference(key)?.alias
+    return { ...base, id: route, name: `${base.name} · ${alias || label}` }
+  }
+  /** Pool-only facade: explicit families/tiers must obey the pool policy. */
   poolMember(): AccountAwareAdapter {
     const raw = this.options.adapter
     const keyFor = async (
@@ -146,9 +266,12 @@ export class AccountPreferencesAdapter extends LlmAdapter {
           'Independent entries cannot be pool members',
           'NO_ADAPTER',
         )
-      const key = account ?? (await this.options.accounts())[0]?.key
+      const key =
+        account ??
+        (await this.defaultKey()) ??
+        (await this.options.accounts())[0]?.key
       if (!key) throw new LlmError('No account available', 'NO_ADAPTER')
-      await this.requireAccount(key, model, false)
+      await this.requireAccount(key, model, 'pool')
       return key
     }
     return new Proxy(raw, {
@@ -177,52 +300,55 @@ export class AccountPreferencesAdapter extends LlmAdapter {
       },
     })
   }
-  override async listModels(
-    provider: string,
-  ): Promise<readonly LlmModelInfo[]> {
+  override async listModels(route: string): Promise<readonly LlmModelInfo[]> {
+    const info = await this.routeAccount(route)
+    if (info === undefined) return []
+    const preferences = this.preference(info.key)
+    // Provider visibility gates every row. The account's picker selection
+    // gates only its own catalog rows: a configured pool tier is not in the
+    // account catalog, and the picker selection must not hide configured pools.
+    const visible = (id: string): boolean =>
+      !id.startsWith(ACCOUNT_MODEL_PREFIX) &&
+      this.options.settings.visible(this.options.provider, id)
+    const allowedForEntry = (id: string): boolean =>
+      visible(id) && accountAllowsEntry(preferences, id)
     const result = new Map<string, LlmModelInfo>()
-    const catalogs = await Promise.all(
-      (await this.options.accounts()).map(async (account) => ({
-        ...account,
-        models: await this.models(account.key).catch(() => []),
-      })),
-    )
-    for (const { key, label, models } of catalogs) {
-      const preferences = this.preference(key)
-      for (const model of models) {
-        if (model.id.startsWith(ACCOUNT_MODEL_PREFIX)) continue
-        if (
-          accountAllowsPool(preferences, model.id) &&
-          this.options.settings.visible(this.options.provider, model.id) &&
-          !result.has(model.id)
-        )
-          result.set(model.id, model)
-        if (
-          preferences?.independentEntry === true &&
-          this.options.settings.visible(this.options.provider, model.id)
-        ) {
-          const id = accountModelId(key, model.id)
-          result.set(id, {
-            ...model,
-            id,
-            name: `${preferences.alias || label} · ${model.name}`,
-          })
-        }
+    for (const model of await this.models(info.key).catch(() => [])) {
+      if (!allowedForEntry(model.id)) continue
+      // The host requires each model's provider to be the route it listed
+      // under; a group route would otherwise reject the whole catalog.
+      result.set(model.id, { ...model, provider: route })
+    }
+    // One account keeps the saved independent-entry rows working, so an old
+    // settings file keeps its exact meaning. Two or more accounts always render
+    // one group per account, so the flag stays saved and is ignored.
+    if (this.known.length <= 1 && preferences?.independentEntry === true) {
+      for (const model of await this.models(info.key).catch(() => [])) {
+        if (!allowedForEntry(model.id)) continue
+        const id = accountModelId(info.key, model.id)
+        result.set(id, {
+          ...model,
+          provider: route,
+          id,
+          name: `${preferences.alias || info.label} · ${model.name}`,
+        })
       }
     }
-    for (const model of (await this.options
-      .pool()
-      ?.modelsForProvider(this.options.provider)) ?? []) {
-      if (
-        model.id.startsWith(ACCOUNT_MODEL_PREFIX) ||
-        !this.options.settings.visible(this.options.provider, model.id)
-      )
-        continue
-      try {
-        await this.options.pool()!.resolveModel(provider, model.id)
-        result.set(model.id, model)
-      } catch {
-        /* excluded tier */
+    // Configured families and tiers are picker rows on the bare provider route,
+    // and the route serving them is the default account's.
+    if (readAccountRouteId(route) === undefined) {
+      for (const model of (await this.options
+        .pool()
+        ?.modelsForProvider(this.options.provider)) ?? []) {
+        if (!visible(model.id)) continue
+        try {
+          await this.options
+            .pool()!
+            .resolveModel(this.options.provider, model.id)
+          result.set(model.id, { ...model, provider: route })
+        } catch {
+          /* excluded tier */
+        }
       }
     }
     const priority = (model: LlmModelInfo): number =>
@@ -233,40 +359,49 @@ export class AccountPreferencesAdapter extends LlmAdapter {
     )
   }
   override async resolveModel(
-    provider: string,
+    route: string,
     id: string,
   ): Promise<LlmResolvedModelInfo> {
     const independent = parseAccountModelId(id)
-    if (independent) {
-      await this.requireAccount(independent.account, independent.model, true)
-      const info = await this.options.adapter.resolveOwnModel(
-        provider,
+    if (independent !== undefined) {
+      const info = await this.requireAccount(
+        independent.account,
+        independent.model,
+      )
+      const resolved = await this.options.adapter.resolveOwnModel(
+        this.options.provider,
         independent.model,
         independent.account,
       )
-      const label =
-        (await this.options.accounts()).find(
-          (entry) => entry.key === independent.account,
-        )?.label ?? independent.account
+      const alias = this.preference(independent.account)?.alias
       return {
-        ...info,
+        ...resolved,
+        provider: route,
         id,
-        name: `${this.preference(independent.account)?.alias || label} · ${info.name}`,
+        name: `${alias || info.label} · ${resolved.name}`,
       }
     }
+    const routeInfo = await this.routeAccount(route)
+    if (routeInfo === undefined) throw this.unavailable(route, id)
     const pool = this.options.pool()
-    if (pool && (await pool.owns(this.options.provider, id)))
-      return pool.resolveModel(provider, id)
-    return this.options.adapter.resolveOwnModel(
-      provider,
-      id,
-      await this.fallback(id),
+    if (
+      readAccountRouteId(route) === undefined &&
+      pool !== undefined &&
+      (await pool.owns(this.options.provider, id))
     )
+      return pool.resolveModel(this.options.provider, id)
+    await this.requireAccount(routeInfo.key, id)
+    const resolved = await this.options.adapter.resolveOwnModel(
+      this.options.provider,
+      id,
+      routeInfo.key,
+    )
+    return { ...resolved, provider: route }
   }
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const independent = parseAccountModelId(options.model)
-    if (independent) {
-      await this.requireAccount(independent.account, independent.model, true)
+    if (independent !== undefined) {
+      await this.requireAccount(independent.account, independent.model)
       yield* streamAccountWithReplay(
         this.options.adapter,
         options,
@@ -275,15 +410,30 @@ export class AccountPreferencesAdapter extends LlmAdapter {
       )
       return
     }
+    const routeInfo = await this.routeAccount(options.provider)
+    if (routeInfo === undefined)
+      throw this.unavailable(options.provider, options.model)
     const pool = this.options.pool()
-    if (pool && (await pool.owns(this.options.provider, options.model))) {
+    if (
+      readAccountRouteId(options.provider) === undefined &&
+      pool !== undefined &&
+      (await pool.owns(this.options.provider, options.model))
+    ) {
       yield* pool.stream(options)
       return
     }
+    await this.requireAccount(routeInfo.key, options.model)
     yield* streamAccountWithReplay(
       this.options.adapter,
       options,
-      await this.fallback(options.model),
+      routeInfo.key,
+      options.model,
+    )
+  }
+  private unavailable(route: string, model: string): LlmError {
+    return new LlmError(
+      `Account route unavailable: ${route}/${model}`,
+      'NO_ADAPTER',
     )
   }
 }

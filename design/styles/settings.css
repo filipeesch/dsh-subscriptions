@@ -106,3 +106,18 @@
 .provider-tab {
   min-height: var(--dsx-size-touch);
 }
+
+.nested-summary {
+  min-height: var(--dsx-size-touch);
+  width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+  padding-left: var(--dsx-spacing-lg);
+}
+
+.picker-option {
+  min-height: var(--dsx-size-touch);
+  width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}

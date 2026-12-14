@@ -9,7 +9,10 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
-import { accountModelId } from '../src/providers/account-preferences.js'
+import {
+  accountModelId,
+  accountRouteId,
+} from '../src/providers/account-preferences.js'
 import { saveAccountSession } from '../src/auth/store.js'
 import * as plugin from '../src/index.js'
 import { createFakeConnection } from './fake-connection.js'
@@ -154,6 +157,8 @@ test('main, model-bound and subagent speeds stay independent through RPC, routin
       await host.stream(id, undefined)
     await host.stream('child', undefined, 'plain-model')
     await host.stream('child', 'priority', accountModelId('a', 'fast-model'))
+    // Two accounts ignore the saved independent-entry flag: the picker offers
+    // plain model ids only, so the account-scoped id is not a fast selection.
     assert.deepEqual(
       await host.call('speed', {
         sessionId: 'child',
@@ -161,10 +166,7 @@ test('main, model-bound and subagent speeds stay independent through RPC, routin
       }),
       {
         ok: true,
-        value: {
-          tier: 'fast',
-          fastModels: ['fast-model', accountModelId('a', 'fast-model')],
-        },
+        value: { tier: 'standard', fastModels: ['fast-model'] },
       },
     )
     assert.equal(
@@ -244,10 +246,7 @@ test('main, model-bound and subagent speeds stay independent through RPC, routin
       await host.call('speed', { sessionId: 'child', model: 'fast-model' }),
       {
         ok: true,
-        value: {
-          tier: 'fast',
-          fastModels: ['fast-model', accountModelId('a', 'fast-model')],
-        },
+        value: { tier: 'fast', fastModels: ['fast-model'] },
       },
     )
     await host.stream('child', 'priority')
@@ -274,6 +273,117 @@ test('main, model-bound and subagent speeds stay independent through RPC, routin
     )
   } finally {
     await host?.runtime.dispose()
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  }
+})
+test('the fast tier follows the serving account on a routed picker group', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'codex-fast-account-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const requests: { authorization: string | null; service_tier?: string }[] = []
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      if (url.includes('/codex/models')) {
+        const fast = headers.get('authorization') === 'Bearer synthetic-a'
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                slug: 'fast-model',
+                display_name: 'Fast model',
+                service_tiers: fast ? [{ id: 'priority' }] : [],
+              },
+            ],
+          }),
+        )
+      }
+      if (url.endsWith('/codex/responses')) {
+        const body = JSON.parse(String(init?.body))
+        requests.push({
+          authorization: headers.get('authorization'),
+          ...(body.service_tier === undefined
+            ? {}
+            : { service_tier: body.service_tier }),
+        })
+        return new Response(
+          'data: {"type":"response.output_text.delta","delta":"OK"}\n\n' +
+            'data: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\n' +
+            'data: [DONE]\n\n',
+        )
+      }
+      throw new Error(`Unexpected outbound request: ${url}`)
+    },
+  )
+  const ctx = new Context()
+  const adapterMap = new Map<string, AccountAwareAdapter>()
+  ctx.provide('llm', {
+    registerAdapter: (routes: string[], adapter: AccountAwareAdapter) => {
+      for (const route of routes) adapterMap.set(route, adapter)
+      return Object.assign(() => {}, { replace: () => {} })
+    },
+  })
+  const connection = createFakeConnection()
+  ctx.provide('connection', connection.connection)
+  const runtime = ctx.plugin(plugin, {
+    providers: ['codex'],
+    codexClientVersion: '0.100.0',
+    pool: { enabled: false },
+  })
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.ok(connection.registered())
+    // b is saved first, so it is the internal default (the bare route).
+    for (const account of ['b', 'a'])
+      await saveAccountSession('codex', account, {
+        accessToken: `synthetic-${account}`,
+        refreshToken: 'synthetic-refresh',
+        accountId: account,
+        expiresAt: Date.now() + 86400000,
+      })
+    const call = (endpoint: string, payload: unknown) =>
+      connection.handler(endpoint, payload, new AbortController().signal)
+    assert.equal(
+      (
+        await call('setSpeed', {
+          sessionId: 's1',
+          tier: 'fast',
+          model: 'fast-model',
+        })
+      ).ok,
+      true,
+    )
+    const stream = async (provider: string) => {
+      for await (const chunk of adapterMap.get('codex')!.stream({
+        provider,
+        model: 'fast-model',
+        messages: [],
+        sessionId: 's1' as never,
+      }))
+        void chunk
+    }
+    // The bare route serves b, whose catalog has no fast tier.
+    await stream('codex')
+    // The only other account's group serves a, whose catalog does.
+    await stream(accountRouteId('codex', 'a'))
+    assert.deepEqual(
+      requests.map((request) => ({
+        authorization: request.authorization,
+        service_tier: request.service_tier,
+      })),
+      [
+        { authorization: 'Bearer synthetic-b', service_tier: undefined },
+        { authorization: 'Bearer synthetic-a', service_tier: 'priority' },
+      ],
+      'the fast tier is sent only through the account whose catalog advertises it',
+    )
+  } finally {
+    await runtime.dispose()
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
     await rm(home, { recursive: true, force: true })

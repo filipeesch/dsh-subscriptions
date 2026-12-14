@@ -1,0 +1,77 @@
+<Screen id="composer-model-picker" title="Composer · Model picker with two Claude accounts" background="color.canvas">
+  <Stack align="center" padding={{ mobile: "spacing.sm", tablet: "spacing.lg" }}>
+    <Stack id="composer" styleClass="settings-shell" gap="spacing.md">
+      <Card id="composer-card" variant="outlined" padding="spacing.md" radius="radius.account" borderColor="color.border" background="color.surface">
+        <Stack gap="spacing.md">
+          <Text color="color.subtle">Message the agent…</Text>
+          <Stack direction="row" align="center" justify="between" gap="spacing.sm" wrap>
+            <Button id="model-trigger" styleClass="picker-option" variant="secondary">Claude · Work · Example Sonnet model</Button>
+            <Button id="composer-send" styleClass="provider-action">Send</Button>
+          </Stack>
+          <Text id="footer-quota" color="color.subtle" variant="caption">Footer quota (illustrative): Work · 62% weekly · the selected model’s account</Text>
+        </Stack>
+      </Card>
+      <Variants id="picker" chosen="two-groups">
+      <Variant branch="two-groups">
+    <Card id="model-picker" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.border" background="color.surface">
+        <Stack gap="spacing.xs">
+          <Stack id="group-claude-work" gap="spacing.xs" padding="spacing.sm">
+            <Text variant="label" color="color.subtle">Claude · Work</Text>
+            <Button id="pick-work-opus" styleClass="picker-option" variant="ghost">Example Opus model</Button>
+            <Button id="pick-work-sonnet" styleClass="picker-option" variant="secondary">Example Sonnet model ✓ selected</Button>
+            <Button id="pick-work-haiku" styleClass="picker-option" variant="ghost">Example Haiku model</Button>
+          </Stack>
+          <Divider />
+          <Stack id="group-claude-personal" gap="spacing.xs" padding="spacing.sm">
+            <Text variant="label" color="color.subtle" styleClass="copy-note">Claude · filipe.a-very-long-personal-address@example.org</Text>
+            <Button id="pick-personal-sonnet" styleClass="picker-option" variant="ghost">Example Sonnet model</Button>
+          </Stack>
+          <Divider />
+          <Stack id="group-codex" gap="spacing.xs" padding="spacing.sm">
+            <Text variant="label" color="color.subtle">Codex (ChatGPT)</Text>
+            <Button id="pick-codex" styleClass="picker-option" variant="ghost">Example Codex model</Button>
+          </Stack>
+        </Stack>
+      </Card>
+      <Text color="color.subtle" variant="caption" styleClass="copy-note">Fictitious example. Each account has its own group, titled with its name or e-mail. Requests never move to the other account, even when its quota is used up.</Text>
+      </Variant>
+      <Variant branch="no-personal-group">
+    <Card id="model-picker" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.border" background="color.surface">
+        <Stack gap="spacing.xs">
+          <Stack id="group-claude-work" gap="spacing.xs" padding="spacing.sm">
+            <Text variant="label" color="color.subtle">Claude · Work</Text>
+            <Button id="pick-work-opus" styleClass="picker-option" variant="ghost">Example Opus model</Button>
+            <Button id="pick-work-sonnet" styleClass="picker-option" variant="secondary">Example Sonnet model ✓ selected</Button>
+            <Button id="pick-work-haiku" styleClass="picker-option" variant="ghost">Example Haiku model</Button>
+          </Stack>
+          <Divider />
+          <Stack id="group-codex" gap="spacing.xs" padding="spacing.sm">
+            <Text variant="label" color="color.subtle">Codex (ChatGPT)</Text>
+            <Button id="pick-codex" styleClass="picker-option" variant="ghost">Example Codex model</Button>
+          </Stack>
+        </Stack>
+      </Card>
+      <Text color="color.subtle" variant="caption" styleClass="copy-note">Personal has no models selected in Settings, so it has no group.</Text>
+      </Variant>
+      <Variant branch="one-account">
+    <Card id="model-picker" variant="outlined" padding="spacing.xs" radius="radius.account" borderColor="color.border" background="color.surface">
+        <Stack gap="spacing.xs">
+          <Stack id="group-claude-work" gap="spacing.xs" padding="spacing.sm">
+            <Text variant="label" color="color.subtle">Claude</Text>
+            <Button id="pick-work-opus" styleClass="picker-option" variant="ghost">Example Opus model</Button>
+            <Button id="pick-work-sonnet" styleClass="picker-option" variant="secondary">Example Sonnet model ✓ selected</Button>
+            <Button id="pick-work-haiku" styleClass="picker-option" variant="ghost">Example Haiku model</Button>
+          </Stack>
+          <Divider />
+          <Stack id="group-codex" gap="spacing.xs" padding="spacing.sm">
+            <Text variant="label" color="color.subtle">Codex (ChatGPT)</Text>
+            <Button id="pick-codex" styleClass="picker-option" variant="ghost">Example Codex model</Button>
+          </Stack>
+        </Stack>
+      </Card>
+      <Text color="color.subtle" variant="caption" styleClass="copy-note">With one account the group is titled with the provider name alone.</Text>
+      </Variant>
+      </Variants>
+    </Stack>
+  </Stack>
+</Screen>

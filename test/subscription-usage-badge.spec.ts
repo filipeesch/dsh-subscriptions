@@ -52,6 +52,7 @@ import { visibleUsageWindows } from '../src/client/usage-window-filter.js'
 import { fetchMiniMaxUsage } from '../src/providers/minimax-usage.js'
 import { fetchKimiCodeUsage } from '../src/providers/external-usage.js'
 import { usageWindowLabel as externalUsageWindowLabel } from '../src/client/UsageWindowRow.js'
+import { accountRouteId } from '../src/providers/account-model.js'
 
 const windows: UsageWindow[] = Array.from({ length: 60 }, (_, i) => ({
   kind: 'other',
@@ -751,6 +752,57 @@ test('the footer bar follows the live selection, its account, and no substitute'
     footerBar([], { provider: 'cursor', model: 'claude-sonnet-5-5' }).name,
     'Cursor',
   )
+})
+
+test('an account group route selects its account in the footer bar and retention', () => {
+  const claude = {
+    provider: 'claude' as const,
+    name: 'Claude',
+    accounts: [
+      {
+        key: 'default',
+        isDefault: true,
+        windows: [{ kind: 'session' as const, usedPercent: 10 }],
+      },
+      {
+        key: 'second',
+        isDefault: false,
+        windows: [{ kind: 'session' as const, usedPercent: 20 }],
+      },
+    ],
+  }
+  const route = accountRouteId('claude', 'second')
+  const selected = footerBar([claude], {
+    provider: route,
+    model: 'claude-sonnet-5',
+  })
+  assert.equal(selected.account?.key, 'second')
+  assert.equal(selected.window?.usedPercent, 20)
+  assert.equal(selected.name, 'Claude')
+
+  // A group whose account has no reading hides the bar instead of falling
+  // back to the default account's numbers.
+  const onlyDefault = {
+    ...claude,
+    accounts: [claude.accounts[0]!],
+  }
+  const missing = footerBar([onlyDefault], {
+    provider: route,
+    model: 'claude-sonnet-5',
+  })
+  assert.equal(missing.account, undefined)
+  assert.equal(missing.window, undefined)
+  assert.equal(missing.name, 'Claude')
+
+  // The bare provider route still reads the default account.
+  assert.equal(
+    footerBar([claude], { provider: 'claude', model: 'claude-sonnet-5' })
+      .account?.key,
+    'default',
+  )
+  // Retention recognizes the provider part of an account route.
+  const current = { provider: route, model: 'claude-sonnet-5' }
+  assert.deepEqual(retainSubscriptionSelection(undefined, current), current)
 })
 
 test('an ordinary model does not borrow a non-default account that survived grouping', () => {

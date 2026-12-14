@@ -73,7 +73,7 @@ ${formScope} input:not([type="checkbox"]),
 ${formScope} select {
   box-sizing: border-box;
   min-width: 0;
-  height: 34px;
+  height: 44px;
   padding: 0 12px;
   border: 0.5px solid var(--dsw-alias-border-l4, var(--dsw-alias-border-l2));
   border-radius: var(--dsw-radius-md, 8px);
@@ -107,7 +107,8 @@ ${formScope} option {
 }
 ${formScope} label:has(> input[type="checkbox"]) {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  min-height: 44px;
   gap: 6px;
   font-size: 14px;
   line-height: 20px;
@@ -131,7 +132,7 @@ ${formScope} button {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  min-height: 28px;
+  min-height: 44px;
   padding: 0 10px;
   border: 0.5px solid var(--dsw-alias-border-l3, var(--dsw-alias-border-l2));
   border-radius: var(--dsw-radius-sm, 6px);
@@ -159,7 +160,7 @@ ${formScope} button.dsh-subscription-quiet {
   color: var(--dsw-alias-label-secondary, var(--dsw-alias-label-primary));
 }
 ${formScope} :is(footer, .dsh-subscription-dialog-actions) button {
-  min-height: 34px;
+  min-height: 44px;
   padding: 0 14px;
   border-radius: var(--dsw-radius-md, 8px);
   font-size: 13px;
@@ -181,6 +182,9 @@ ${formScope} summary:focus-visible {
   outline-offset: 2px;
 }
 ${formScope} summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
   border-radius: var(--dsw-radius-sm, 6px);
 }
 ${formScope} summary:hover {

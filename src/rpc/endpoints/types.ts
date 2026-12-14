@@ -28,7 +28,6 @@ export type EndpointName =
   | 'manual'
   | 'cancel'
   | 'logout'
-  | 'setDefault'
   | 'usage'
   | 'externalStatus'
   | 'externalUsage'

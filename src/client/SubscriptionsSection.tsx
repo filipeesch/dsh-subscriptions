@@ -36,9 +36,16 @@ import { CursorCard } from './CursorCard.js'
 import { OllamaCard } from './OllamaCard.js'
 import { ExternalUsageDetail } from './ExternalUsageDetail.js'
 import type { ExternalSource } from './ExternalUsageDetail.js'
-import { OAuthProviderDetail as OAuthDetail } from './OAuthProviderDetail.js'
+import { clientVersionText } from './OAuthProviderDetail.js'
+import { AccountRowDetail } from './AccountRowDetail.js'
+import { AccountManageDialog } from './AccountManageDialog.js'
+import { AddAccountDialog } from './AddAccountDialog.js'
 import type { OllamaSettingsView } from './ollama-draft.js'
-import { configuredRows, ROSTER_PROVIDERS } from './provider-roster.js'
+import {
+  accountRowKey,
+  configuredRows,
+  ROSTER_PROVIDERS,
+} from './provider-roster.js'
 import type {
   ConfiguredRow,
   ConfirmedRow,
@@ -71,6 +78,12 @@ export interface AccountStatus {
   expiresAt?: number
   plan?: string
   isDefault: boolean
+  /** Editable name saved for the account, when one is set. */
+  alias?: string
+  /** Whether the account's own model group is listed in the picker. */
+  groupListed?: boolean
+  /** Saved picker-model count when the account has an explicit selection. */
+  entryCount?: number
 }
 
 /** One provider's login state as answered by the `status` endpoint. */
@@ -266,7 +279,12 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [resetMessage, setResetMessage] = useState('')
   const [resetAccount, setResetAccount] = useState<string>()
   const resetDialogRef = useRef<HTMLDialogElement>(null)
-  const [managedProvider, setManagedProvider] = useState<{
+  const [managedAccount, setManagedAccount] = useState<{
+    id: SubscriptionProvider
+    name: string
+    account: AccountStatus
+  }>()
+  const [addAccountFor, setAddAccountFor] = useState<{
     id: SubscriptionProvider
     name: string
   }>()
@@ -285,9 +303,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [attention, setAttention] = useState<ReadonlySet<RosterProviderId>>(
     new Set(),
   )
-  const [expanded, setExpanded] = useState<ReadonlySet<RosterProviderId>>(
-    new Set(),
-  )
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [addMode, setAddMode] = useState(false)
   const [outcome, setOutcome] = useState<string>()
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -644,12 +660,12 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     setUsageErrors((prev) => dropStale(prev, live))
   }, [statuses, usages, usageErrors])
 
-  // Read usage for an expanded row only: a collapsed roster performs no usage
-  // read, and expanding a row starts the read its card performed on mount.
+  // Read usage for an expanded account row only: a collapsed roster performs
+  // no usage read, and expanding one account starts that account's read alone.
   useEffect(() => {
     for (const { id } of OAUTH_PROVIDERS) {
-      if (!expanded.has(id)) continue
       for (const account of statuses[id]?.accounts ?? []) {
+        if (!expanded.has(accountRowKey(id, account.key))) continue
         const key = id + ':' + account.key
         if (usages[key] === undefined && usageErrors[key] === undefined)
           void loadUsage(id, account.key)
@@ -789,23 +805,6 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     [rpc, t, setProviderError, pollStatus],
   )
 
-  const setDefault = useCallback(
-    async (provider: SubscriptionProvider, account: string): Promise<void> => {
-      if (rpc === undefined) return
-      setProviderError(provider, undefined)
-      try {
-        await callSubscriptionsAuth<{ ok: true }>(rpc, 'setDefault', {
-          provider,
-          account,
-        })
-      } catch (error) {
-        setProviderError(provider, messageOf(error))
-      }
-      await pollStatus()
-    },
-    [rpc, setProviderError, pollStatus],
-  )
-
   const copyDeviceCode = useCallback(
     (provider: SubscriptionProvider, userCode: string): void => {
       void navigator.clipboard
@@ -906,11 +905,11 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     headingRef.current?.focus()
   }, [addMode])
 
-  function toggleRow(row: RosterProviderId): void {
+  function toggleRow(key: string): void {
     setExpanded((prev) => {
       const next = new Set(prev)
-      if (next.has(row)) next.delete(row)
-      else next.add(row)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
       return next
     })
   }
@@ -920,52 +919,16 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     setAddMode(true)
   }
 
+  function providerNameOf(provider: SubscriptionProvider): string {
+    return (
+      rows.find((entry) => entry.id === provider)?.name ??
+      ROSTER_PROVIDERS.find((entry) => entry.id === provider)?.name ??
+      provider
+    )
+  }
+
   function renderDetail(row: ConfiguredRow) {
     if (rpc === undefined) return null
-    if (row.family === 'oauth') {
-      const id = row.id as SubscriptionProvider
-      return OAuthDetail({
-        t,
-        provider: id,
-        status: statuses[id],
-        error: errors[id],
-        usages,
-        observedAt,
-        usageErrors,
-        usageLoading,
-        deviceCode: deviceCodes[id],
-        copiedCode: copiedCode === id,
-        manualDraft: manualDrafts[id],
-        resetBusy,
-        resetAccount,
-        resetMessage,
-        onManualDraft: (value) =>
-          setManualDrafts((prev) => ({ ...prev, [id]: value })),
-        onManualSubmit: () => {
-          void submitManual(id)
-        },
-        onLogin: (method) => {
-          void login(id, method)
-        },
-        onCancel: () => {
-          void cancel(id)
-        },
-        onLogout: (account, display) => {
-          void logout(id, account, display, row.name)
-        },
-        onSetDefault: (account) => {
-          void setDefault(id, account)
-        },
-        onCopyDeviceCode: (code) => copyDeviceCode(id, code),
-        onRefreshUsage: (account) => {
-          void loadUsage(id, account, true)
-        },
-        onManage: () => setManagedProvider({ id, name: row.name }),
-        onPrepareReset: (account) => {
-          void prepareReset(account)
-        },
-      })
-    }
     if (row.family === 'cursor')
       return (
         <CursorCard
@@ -999,6 +962,154 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
       )
     return (
       <ExternalUsageDetail rpc={rpc} t={t} source={row.id as ExternalSource} />
+    )
+  }
+
+  function renderAccountDetail(
+    provider: SubscriptionProvider,
+    account: AccountStatus,
+  ) {
+    if (rpc === undefined) return null
+    const key = provider + ':' + account.key
+    return (
+      <AccountRowDetail
+        key={key}
+        rpc={rpc}
+        t={t}
+        provider={provider}
+        status={statuses[provider]}
+        account={account}
+        usage={usages[key]}
+        observedAt={observedAt[key]}
+        usageError={usageErrors[key]}
+        usageLoading={usageLoading[key] === true}
+        resetBusy={resetBusy}
+        resetAccount={resetAccount}
+        resetMessage={resetMessage}
+        onLogout={(accountKey, display) => {
+          void logout(provider, accountKey, display, providerNameOf(provider))
+        }}
+        onRefreshUsage={(accountKey) => {
+          void loadUsage(provider, accountKey, true)
+        }}
+        onManage={() =>
+          setManagedAccount({
+            id: provider,
+            name: providerNameOf(provider),
+            account,
+          })
+        }
+        onPrepareReset={(accountKey) => {
+          void prepareReset(accountKey)
+        }}
+      />
+    )
+  }
+
+  function renderProviderNotice(provider: SubscriptionProvider) {
+    const status = statuses[provider]
+    if (status === undefined) return null
+    const deviceCode = deviceCodes[provider]
+    const busy = status.busy === true
+    if (
+      status.clientVersion === undefined &&
+      (status.detail === undefined || status.detail === '') &&
+      errors[provider] === undefined &&
+      !busy
+    )
+      return null
+    return (
+      <div style={styles.detail}>
+        {status.clientVersion !== undefined && (
+          <span style={styles.clientVersion} title={t('clientVersionHint')}>
+            {clientVersionText(t, status.clientVersion)}
+          </span>
+        )}
+        {status.detail !== undefined && status.detail !== '' && (
+          <p style={styles.statusLine}>{status.detail}</p>
+        )}
+        {errors[provider] !== undefined && (
+          <p style={styles.errorLine}>{errors[provider]}</p>
+        )}
+        {busy && deviceCode !== undefined && (
+          <div style={styles.deviceCode}>
+            <span style={styles.statusLine}>{t('deviceCodePrompt')}</span>
+            <span style={styles.deviceCodeText}>{deviceCode.userCode}</span>
+            <div style={styles.actions}>
+              <button
+                type="button"
+                onClick={() => copyDeviceCode(provider, deviceCode.userCode)}
+              >
+                {copiedCode === provider
+                  ? t('deviceCodeCopied')
+                  : t('deviceCodeCopy')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  window.open(deviceCode.verificationUrl, '_blank', 'noopener')
+                }}
+              >
+                {t('deviceCodeOpenPage')}
+              </button>
+            </div>
+          </div>
+        )}
+        {busy && deviceCode === undefined && (
+          <details style={styles.manual}>
+            <summary>{t('manualSummary')}</summary>
+            <div style={styles.manualRow}>
+              <input
+                style={styles.manualInput}
+                value={manualDrafts[provider]}
+                placeholder={t('manualPlaceholder')}
+                aria-label={t('manualPlaceholder')}
+                onChange={(event) =>
+                  setManualDrafts((prev) => ({
+                    ...prev,
+                    [provider]: event.target.value,
+                  }))
+                }
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  void submitManual(provider)
+                }}
+              >
+                {t('submit')}
+              </button>
+            </div>
+          </details>
+        )}
+        {busy && (
+          <div style={styles.actions}>
+            <button
+              type="button"
+              onClick={() => {
+                void cancel(provider)
+              }}
+            >
+              {t('cancel')}
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  function renderProviderSettings(provider: SubscriptionProvider) {
+    if (rpc === undefined) return null
+    return (
+      <ProviderAccountManager
+        provider={provider}
+        name={providerNameOf(provider)}
+        rpc={rpc}
+        t={t}
+        onSaved={() => {
+          void refresh()
+        }}
+      />
     )
   }
 
@@ -1050,25 +1161,53 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
             ...(failure === undefined ? {} : { error: failure }),
             ...(outcome === undefined ? {} : { outcome }),
             expanded,
+            statuses,
             onToggle: toggleRow,
             onAdd: openAdd,
+            onAddAccount: (provider) =>
+              setAddAccountFor({
+                id: provider,
+                name: providerNameOf(provider),
+              }),
             onRetry: () => {
               void refresh()
             },
             headingRef,
             renderDetail,
+            renderAccountDetail,
+            renderProviderNotice,
+            renderProviderSettings,
           })}
         </>
       )}
-      {managedProvider && (
-        <ProviderAccountManager
-          provider={managedProvider.id}
-          name={managedProvider.name}
+      {managedAccount && (
+        <AccountManageDialog
+          key={managedAccount.id + ':' + managedAccount.account.key}
+          provider={managedAccount.id}
+          providerName={managedAccount.name}
+          account={managedAccount.account}
           rpc={rpc}
           t={t}
           onClose={() => {
-            setManagedProvider(undefined)
+            setManagedAccount(undefined)
             void refresh()
+          }}
+          onSaved={() => {
+            setManagedAccount(undefined)
+            void refresh()
+          }}
+        />
+      )}
+      {addAccountFor && (
+        <AddAccountDialog
+          provider={addAccountFor.id}
+          providerName={addAccountFor.name}
+          t={t}
+          onCancel={() => setAddAccountFor(undefined)}
+          onContinue={(method) => {
+            const provider = addAccountFor.id
+            setAddAccountFor(undefined)
+            void login(provider, method ?? 'oauth')
           }}
         />
       )}

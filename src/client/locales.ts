@@ -3,33 +3,64 @@
 /** English strings (the key-set source of truth for this pair). */
 export const en = {
   accountsManage: 'Manage',
-  accountsTitle: 'Manage {provider} accounts',
-  accountsHint:
-    'Choose which accounts serve pooled LLM requests. Pool exclusion applies only to LLM routing, not tools or session-wide isolation.',
   accountsLoading: 'Loading accounts…',
   accountsLoadFailed: 'Could not load account settings: {message}',
   accountsSaveFailed: 'Could not save changes: {message}',
-  accountsEmpty:
-    'No connected accounts. Add an account on the provider card first.',
-  accountsAlias: 'Alias (optional)',
   accountsPoolEnabled: 'Include in the LLM account pool',
-  accountsIndependent: 'Show an independent entry in the model picker',
-  accountsIndependentHint:
-    'Independent LLM routes use only this account, with no fallback to another account. This does not isolate tools or the whole session.',
-  accountsModels: 'Pool model allowlist',
-  accountsModelsAll: 'All models',
-  accountsModelsCount: '{count} selected',
-  accountsModelsHint:
-    'Applies only to pooled LLM routing, not independent entries. An empty selection allows no models. Turning off pool participation keeps this selection for later.',
   accountsModelsAutomatic: 'Allow all models, including future models',
   accountsNoModels: 'No models reported for this account.',
-  accountsCatalogUnavailable:
-    'Model discovery is currently unavailable. Saved model selections are preserved.',
+  providerSettingsSummary: 'Provider settings · All {provider} accounts',
+  providerSettingsHint:
+    'These apply to every {provider} account. Which models each account shows is set in its Manage dialog.',
+  accountOnly: 'Only account',
+  accountPickerGroup: 'Picker group: {count} models',
+  accountPickerGroupOne: 'Picker group: 1 model',
+  accountPickerGroupAll: 'Picker group: all models',
+  accountNoPickerGroup: 'No picker group',
+  accountReadFailedTitle: 'Could not read {provider} accounts',
+  accountReadFailedHint:
+    'Your saved account settings are unchanged. Retry to see them.',
+  accountManageTitle: 'Manage {provider} · {account}',
+  accountNameLabel: 'Account name',
+  accountNameHint:
+    '{email}. The picker group is titled “{provider} · {groupName}”. Renaming never changes which account the group uses.',
+  accountNameHintUnnamed: 'Without a name, the picker group uses the e-mail.',
+  accountPickerLabel: 'Models in the picker',
+  accountPickerHint:
+    'Only these models appear in this account’s group. Requests through that group never use another account.',
+  accountPickerAuto:
+    'Picker: include every model this account can use, including new ones',
+  accountPoolSummary: 'Advanced · Automatic account pool',
+  accountPoolSeparate: 'Separate from the picker',
+  accountPoolNote:
+    'This only affects configured pools that spread requests across accounts. It does not change the picker group.',
+  accountUnsavedTitle: 'Unsaved changes to {account}',
+  accountUnsavedHint:
+    'Nothing is written until you save. Other accounts are not affected.',
+  accountSaving: 'Saving {account}…',
+  accountSave: 'Save account',
+  accountSaveErrorTitle: 'Could not save {account}',
+  accountSaveErrorHint:
+    'Your edits are still here and nothing changed. Try again.',
+  accountTryAgain: 'Try again',
+  accountCatalogTitle: 'Model list unavailable',
+  accountCatalogHint:
+    'This account’s models could not be read. Your saved selection is kept and nothing changes until you save.',
+  accountCatalogRetry: 'Retry reading models',
+  accountSignOut: 'Sign out of {account}…',
+  accountSignOutOne: 'Sign out…',
+  addAccountDialogTitle: 'Add a {provider} account',
+  addAccountDialogHint:
+    'Sign in to the other {provider} account in your browser first, then continue. Authorizing while the first account is still signed in connects the same account again. The new account gets its own picker group.',
+  addAccountContinue: 'Continue in browser',
+  rosterAccountsGroups:
+    '{count} accounts connected · each has its own group in the model picker',
+  usageUnavailable: 'Usage is not available for this account right now.',
   modelsPartialSave:
     'Some reasoning defaults were saved. Remaining changes are still in the draft; retry to finish.',
   modelsEdit: 'Edit model list',
   modelsHint:
-    'Configure model visibility, default reasoning effort, subagent speed, context and tools here; Save changes below submits them together with the account settings. Hidden models remain usable by existing sessions; tool changes apply to new sessions.',
+    'Configure model visibility, default reasoning effort, subagent speed, context and tools here. Hidden models remain usable by existing sessions; tool changes apply to new sessions.',
   modelsAutomatic: 'Automatically show all models, including new models',
   modelsSelectAll: 'Select all',
   modelsSelectNone: 'Clear selection',
@@ -73,14 +104,8 @@ export const en = {
     'Requests present this CLI version, and newer models may require a recent one. It is the latest release on npm, or the local CLI / built-in version while npm is unreachable. Refreshing the model list checks again.',
   accountExpires: 'expires {date}',
   defaultBadge: 'Default',
-  setDefault: 'Set as default',
   addAccount: 'Add account',
-  addAccountOAuth: 'Browser authorization',
   addAccountKeychain: 'Import Claude Code',
-  addAccountHint:
-    'Browser authorization signs in whichever account the browser currently uses — switch accounts there first (or use an incognito window with the manual code below) to add a different one.',
-  addAccountHintClaude:
-    'Browser authorization signs in whichever account the browser currently uses; an incognito window with the manual code adds a different one, and importing from Claude Code adds the account the Claude CLI is logged in as.',
   login: 'Log in',
   cancel: 'Cancel',
   logout: 'Log out',
@@ -463,32 +488,58 @@ export const en = {
 /** zh strings, one per {@link en} key. */
 export const zh = {
   accountsManage: '管理',
-  accountsTitle: '管理 {provider} 账号',
-  accountsHint:
-    '选择参与账号池 LLM 请求的账号。退出账号池仅影响 LLM 路由，不影响工具，也不代表整个会话隔离。',
   accountsLoading: '加载账号中…',
   accountsLoadFailed: '账号设置加载失败：{message}',
   accountsSaveFailed: '保存失败：{message}',
-  accountsEmpty: '暂无已连接账号，请先在服务商卡片中添加账号。',
-  accountsAlias: '别名（可选）',
   accountsPoolEnabled: '参与 LLM 账号池',
-  accountsIndependent: '在模型选择器中显示独立入口',
-  accountsIndependentHint:
-    '独立 LLM 路由仅使用此账号，失败时不会回退到其他账号。这不代表工具或整个会话的隔离。',
-  accountsModels: '账号池模型白名单',
-  accountsModelsAll: '全部模型',
-  accountsModelsCount: '已选 {count} 个',
-  accountsModelsHint:
-    '仅影响账号池 LLM 路由，不限制独立入口。清空选择表示不允许任何模型。关闭参与账号池后仍保留此选择。',
   accountsModelsAutomatic: '允许全部模型（包含以后新增的模型）',
   accountsNoModels: '此账号暂未返回模型。',
-  accountsCatalogUnavailable:
-    '暂时无法获取模型目录，已保存的模型选择会被保留。',
+  providerSettingsSummary: '服务商设置 · 全部 {provider} 账号',
+  providerSettingsHint:
+    '以下设置适用于所有 {provider} 账号。各账号在模型选择器中显示哪些模型，请在该账号的管理对话框中设置。',
+  accountOnly: '唯一账号',
+  accountPickerGroup: '选择器分组：{count} 个模型',
+  accountPickerGroupOne: '选择器分组：1 个模型',
+  accountPickerGroupAll: '选择器分组：全部模型',
+  accountNoPickerGroup: '无选择器分组',
+  accountReadFailedTitle: '无法读取 {provider} 账号',
+  accountReadFailedHint: '已保存的账号设置没有变化。重试即可查看。',
+  accountManageTitle: '管理 {provider} · {account}',
+  accountNameLabel: '账号名称',
+  accountNameHint:
+    '{email}。选择器分组标题为“{provider} · {groupName}”。重命名不会改变该分组使用的账号。',
+  accountNameHintUnnamed: '未命名时，选择器分组使用邮箱。',
+  accountPickerLabel: '选择器中的模型',
+  accountPickerHint:
+    '只有这些模型会出现在该账号的分组中。通过该分组发出的请求不会使用其他账号。',
+  accountPickerAuto: '选择器：包含此账号可用的全部模型（含以后新增的模型）',
+  accountPoolSummary: '高级 · 自动账号池',
+  accountPoolSeparate: '与选择器相互独立',
+  accountPoolNote: '仅影响在账号间分摊请求的已配置账号池，不会改变选择器分组。',
+  accountUnsavedTitle: '{account} 有未保存的更改',
+  accountUnsavedHint: '保存前不会写入任何内容，其他账号不受影响。',
+  accountSaving: '正在保存 {account}…',
+  accountSave: '保存账号',
+  accountSaveErrorTitle: '无法保存 {account}',
+  accountSaveErrorHint: '你的修改仍保留在此处，未写入任何内容。请重试。',
+  accountTryAgain: '重试',
+  accountCatalogTitle: '模型列表不可用',
+  accountCatalogHint:
+    '无法读取此账号的模型。已保存的选择会被保留，保存前不会发生任何变化。',
+  accountCatalogRetry: '重新读取模型',
+  accountSignOut: '退出 {account}…',
+  accountSignOutOne: '退出登录…',
+  addAccountDialogTitle: '添加 {provider} 账号',
+  addAccountDialogHint:
+    '请先在浏览器中登录另一个 {provider} 账号，然后再继续。若第一个账号仍处于登录状态，授权会再次连接同一账号。新账号会拥有自己的选择器分组。',
+  addAccountContinue: '在浏览器中继续',
+  rosterAccountsGroups: '已连接 {count} 个账号 · 每个账号在选择器中各有分组',
+  usageUnavailable: '此账号目前无法获取用量。',
   modelsPartialSave:
     '部分推理档已保存，其余更改仍保留在草稿中，请重试完成保存。',
   modelsEdit: '编辑模型列表',
   modelsHint:
-    '在此配置模型显示、默认推理档、子代理速度、上下文与工具，底部的「保存更改」会连同账号设置一起提交。隐藏模型不影响已有会话；工具开关对新建会话生效。',
+    '在此配置模型显示、默认推理档、子代理速度、上下文与工具。隐藏模型不影响已有会话；工具开关对新建会话生效。',
   modelsAutomatic: '自动显示全部模型（包含以后新增的模型）',
   modelsSelectAll: '全选',
   modelsSelectNone: '清空选择',
@@ -532,14 +583,8 @@ export const zh = {
     '请求以这个 CLI 版本号发出，新模型可能要求较新的版本。默认使用 npm 上的最新版本；npm 无法访问时使用本机 CLI 或内置版本。刷新模型列表会重新检查。',
   accountExpires: '过期时间 {date}',
   defaultBadge: '默认',
-  setDefault: '设为默认',
   addAccount: '添加账号',
-  addAccountOAuth: '浏览器授权',
   addAccountKeychain: '导入 Claude Code',
-  addAccountHint:
-    '浏览器授权以浏览器当前登录的账号为准；要添加不同账号，请先在浏览器里切换账号，或用无痕窗口走下方手动授权码。',
-  addAccountHintClaude:
-    '浏览器授权以浏览器当前登录的账号为准；用无痕窗口走手动授权码可以添加另一个账号，从 Claude Code 导入则添加 Claude CLI 当前登录的账号。',
   login: '登录',
   cancel: '取消',
   logout: '退出登录',

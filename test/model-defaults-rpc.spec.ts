@@ -45,7 +45,10 @@ interface FakeLlm {
  * below are independent — they used to pass only in their written order.
  */
 async function mount(
-  options: { tier?: string } = {},
+  options: {
+    tier?: string
+    routes?: { route: string; models: { id: string; name: string }[] }[]
+  } = {},
 ): Promise<{ handler: FakeConnectionHandler; fake: FakeLlm }> {
   process.env.DSH_HOME = HOME
   assert.ok(
@@ -65,23 +68,38 @@ async function mount(
   // contributes it, so the settings catalog has to recognise and skip it.
   if (options.tier !== undefined)
     listed.push({ id: options.tier, name: options.tier })
+  const accountRoutes = options.routes ?? []
+  const modelsFor = (route: string): { id: string; name: string }[] =>
+    route === 'codex'
+      ? listed
+      : (accountRoutes.find((entry) => entry.route === route)?.models ?? [])
   const fakeLlm = {
     listProviders: async (): Promise<{ id: string; name: string }[]> => [
       { id: 'codex', name: 'Codex (ChatGPT)' },
+      ...accountRoutes.map((entry) => ({
+        id: entry.route,
+        name: entry.route,
+      })),
     ],
-    listModels: async (): Promise<{ id: string; name: string }[]> => listed,
-    resolveModelInfo: async (provider: string, model: string) => ({
-      provider,
-      id: model,
-      name: 'GPT-5.6-Sol',
-      reasoning: {
-        efforts: [
-          { id: ReasoningEffortId('low'), name: 'Low' },
-          { id: ReasoningEffortId('high'), name: 'High' },
-        ],
-        defaultEffort: ReasoningEffortId('low'),
-      },
-    }),
+    listModels: async (
+      route: string,
+    ): Promise<{ id: string; name: string }[]> => modelsFor(route),
+    resolveModelInfo: async (provider: string, model: string) => {
+      if (!modelsFor(provider).some((entry) => entry.id === model))
+        throw new Error(`model ${model} is not listed by ${provider}`)
+      return {
+        provider,
+        id: model,
+        name: 'GPT-5.6-Sol',
+        reasoning: {
+          efforts: [
+            { id: ReasoningEffortId('low'), name: 'Low' },
+            { id: ReasoningEffortId('high'), name: 'High' },
+          ],
+          defaultEffort: ReasoningEffortId('low'),
+        },
+      }
+    },
     registerAdapter: (providers: string[]) => {
       fake.registered.push(...providers)
       return Object.assign(() => {}, {
@@ -122,6 +140,43 @@ async function call(
   return handler(endpoint, payload, new AbortController().signal)
 }
 
+/** Route re-announcement follows the account read on a later microtask. */
+async function waitForReplace(fake: FakeLlm, expected: string[]) {
+  const deadline = Date.now() + 1000
+  while (
+    Date.now() < deadline &&
+    (fake.replaced.length < expected.length ||
+      expected.some((route, index) => fake.replaced[index] !== route))
+  )
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.deepEqual(fake.replaced, expected)
+}
+
+test('modelDefaults unions models that only an account group route lists', async () => {
+  const { handler } = await mount({
+    routes: [
+      {
+        route: 'codex~second',
+        models: [{ id: 'only-second', name: 'Only Second' }],
+      },
+    ],
+  })
+  const result = await call(handler, 'modelDefaults', {})
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  const providers = result.value as {
+    provider: string
+    models: { id: string }[]
+  }[]
+  assert.deepEqual(
+    providers
+      .find((entry) => entry.provider === 'codex')
+      ?.models.map((model) => model.id),
+    ['gpt-5.6-sol', 'only-second'],
+    'the editor sees the union of the provider and its account groups',
+  )
+})
+
 test('modelDefaults serves the listed models with their advertised efforts', async () => {
   const { handler } = await mount()
   const result = await call(handler, 'modelDefaults', {})
@@ -160,8 +215,40 @@ test('modelDefaults refresh validates force and re-announces the picker only on 
   )
   assert.deepEqual(fake.replaced, [])
   assert.equal((await call(handler, 'modelDefaults', { force: true })).ok, true)
-  assert.deepEqual(fake.replaced, ['codex'])
+  await waitForReplace(fake, ['codex'])
   assert.equal(fake.catalogClears, 1)
+})
+
+test('setModelDefault validates a model served only by an account group route', async () => {
+  const { handler } = await mount({
+    routes: [
+      {
+        route: 'codex~second',
+        models: [{ id: 'only-second', name: 'Only Second' }],
+      },
+    ],
+  })
+  const rejected = await call(handler, 'setModelDefault', {
+    provider: 'codex',
+    model: 'only-second',
+    effort: 'max',
+  })
+  assert.equal(rejected.ok, false)
+  if (!rejected.ok)
+    assert.match(
+      rejected.error.message,
+      /does not advertise a "max" reasoning effort/,
+    )
+  assert.equal(
+    (
+      await call(handler, 'setModelDefault', {
+        provider: 'codex',
+        model: 'only-second',
+        effort: 'high',
+      })
+    ).ok,
+    true,
+  )
 })
 
 test('setModelDefault persists and the next modelDefaults reports it', async () => {
@@ -173,7 +260,7 @@ test('setModelDefault persists and the next modelDefaults reports it', async () 
   })
   assert.deepEqual(set, { ok: true, value: { ok: true } })
   // The route re-announces so the model picker re-queries the catalog.
-  assert.deepEqual(fake.replaced, ['codex'])
+  await waitForReplace(fake, ['codex'])
   const view = await call(handler, 'modelDefaults', {})
   assert.equal(view.ok, true)
   if (!view.ok) return

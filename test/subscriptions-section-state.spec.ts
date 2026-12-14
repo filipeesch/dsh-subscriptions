@@ -19,7 +19,9 @@ import {
   PlanWindowsAbsentNote,
   SubscriptionsSection,
 } from '../src/client/SubscriptionsSection.js'
-import { OAuthProviderDetail } from '../src/client/OAuthProviderDetail.js'
+import { OAuthAccountDetail } from '../src/client/OAuthProviderDetail.js'
+import { AddAccountDialog } from '../src/client/AddAccountDialog.js'
+import { AccountRowDetail } from '../src/client/AccountRowDetail.js'
 import type {
   ProviderStatus,
   UsageWindow,
@@ -184,6 +186,13 @@ function findRowHeader(tree: unknown, label: string): Node | undefined {
   )
 }
 
+/** The open add-account dialog node, once Add account was pressed. */
+function addAccountDialog(tree: unknown): Node {
+  const found = nodes(tree).find((node) => node.type === AddAccountDialog)
+  if (found === undefined) throw new Error('missing add-account dialog')
+  return found
+}
+
 /** The row header button whose label names one provider. */
 function rowHeader(tree: unknown, label: string): Node {
   return mustNode(
@@ -260,13 +269,22 @@ test('a failed reconciliation keeps the rows and the confirmed provider, then Re
     failing = false
     buttonByText(component.tree, en.rosterRetry).props.onClick()
     await settle(component)
+    const headers = nodes(component.tree).filter(
+      (node) =>
+        node.type === 'button' && node.props['aria-expanded'] !== undefined,
+    )
     assert.equal(
-      nodes(component.tree).filter(
-        (node) =>
-          node.type === 'button' && node.props['aria-expanded'] !== undefined,
-      ).length,
-      3,
-      'three configured providers, one row each',
+      headers.filter((node) => text(node).includes('Claude ·')).length,
+      1,
+      'the Claude entry has one visible account row',
+    )
+    assert.equal(
+      headers.filter((node) => text(node).includes('Kimi Code')).length,
+      1,
+    )
+    assert.equal(
+      headers.filter((node) => text(node).includes('Cursor')).length,
+      1,
     )
     assert.doesNotMatch(text(component.tree), new RegExp(en.rosterFailedTitle))
   })
@@ -409,22 +427,22 @@ test('a status answer still moves while the roster read fails', async () => {
       login: async () => ({ ok: true, value: { authorizeUrl: '' } }),
     })
     await settle(component)
-    rowHeader(component.tree, 'Grok').props.onClick()
-    await settle(component)
     // The account arrives, and from then on the configured-set read fails.
     grokAccounts = ['grok@example.invalid', 'second@example.invalid']
     externalFails = true
     buttonByText(component.tree, en.addAccount).props.onClick()
     await settle(component)
+    addAccountDialog(component.tree).props.onContinue('oauth')
+    await settle(component)
     assert.match(
       text(component.tree),
       /second@example\.invalid/,
-      'the status answer reached the row detail',
+      'the status answer reached the visible account rows',
     )
     assert.match(
       text(component.tree),
-      new RegExp(t('rosterAccounts', { count: 2 })),
-      'and the collapsed row counts it before the next full read',
+      new RegExp(t('rosterAccountsGroups', { count: 2 })),
+      'and the entry counts it before the next full read',
     )
     assert.match(text(component.tree), new RegExp(en.rosterFailedTitle))
     assert.ok(findRowHeader(component.tree, 'Kimi Code'), 'the rows stay')
@@ -454,10 +472,10 @@ test('a failed cancel keeps its error while the attempt is still busy', async ()
       cancel: async () => ({ ok: false, error: { message: 'cancel failed' } }),
     })
     await settle(component)
-    rowHeader(component.tree, 'Claude').props.onClick()
-    await settle(component)
     busy = true
-    buttonByText(component.tree, en.addAccountOAuth).props.onClick()
+    buttonByText(component.tree, en.addAccount).props.onClick()
+    await settle(component)
+    addAccountDialog(component.tree).props.onContinue('oauth')
     await settle(component)
     assert.ok(
       buttonByText(component.tree, en.cancel),
@@ -551,14 +569,16 @@ test('a recovered status poll clears its own failure line', async () => {
       login: async () => ({ ok: true, value: { authorizeUrl: '' } }),
     })
     await settle(component)
-    rowHeader(component.tree, 'Claude').props.onClick()
-    await settle(component)
     statusFails = true
-    buttonByText(component.tree, en.addAccountOAuth).props.onClick()
+    buttonByText(component.tree, en.addAccount).props.onClick()
+    await settle(component)
+    addAccountDialog(component.tree).props.onContinue('oauth')
     await settle(component)
     assert.match(text(component.tree), new RegExp(en.rosterFailedTitle))
     statusFails = false
-    buttonByText(component.tree, en.addAccountOAuth).props.onClick()
+    buttonByText(component.tree, en.addAccount).props.onClick()
+    await settle(component)
+    addAccountDialog(component.tree).props.onContinue('oauth')
     await settle(component)
     assert.doesNotMatch(text(component.tree), new RegExp(en.rosterFailedTitle))
   })
@@ -607,7 +627,10 @@ test('expanding a row reads that account and shows the pending line', async () =
       (usageCalls[0]!.payload as { provider?: string }).provider,
       'claude',
     )
-    assert.match(text(component.tree), new RegExp(en.usageLoading))
+    const detail = nodes(component.tree).find(
+      (node) => node.type === AccountRowDetail,
+    )
+    assert.equal(detail?.props.usageLoading, true, 'the pending line state')
   })
 })
 
@@ -693,39 +716,139 @@ test('a confirmed provider closes the form, states what was saved, and keeps its
   })
 })
 
+test('two accounts show two visible rows and no quota until one expands', async () => {
+  await withBrowser(async () => {
+    const accounts = [
+      {
+        key: 'work',
+        isDefault: true,
+        alias: 'Work',
+        plan: 'Max 5x',
+        groupListed: true,
+      },
+      {
+        key: 'personal',
+        isDefault: false,
+        account: 'me@example.com',
+        plan: 'Pro',
+        groupListed: true,
+      },
+    ]
+    const { component, calls } = sectionWith({
+      status: async () => ({
+        ok: true,
+        value: {
+          providers: {
+            ...PROVIDERS,
+            claude: { busy: false, accounts },
+          },
+        },
+      }),
+    })
+    await settle(component)
+    const body = text(component.tree)
+    assert.match(
+      body,
+      /2 accounts connected · each has its own group in the model picker/,
+    )
+    assert.match(body, /Claude · Work · Max 5x · Picker group: all models/)
+    assert.match(
+      body,
+      /Claude · me@example\.com · Pro · Picker group: all models/,
+    )
+    const headers = nodes(component.tree).filter(
+      (node) =>
+        node.type === 'button' &&
+        node.props['aria-expanded'] !== undefined &&
+        text(node).includes('Claude ·'),
+    )
+    assert.equal(headers.length, 2)
+    assert.ok(
+      headers.every((header) => header.props['aria-expanded'] === false),
+    )
+    assert.equal(
+      calls.filter((call) => call.endpoint === 'subscriptions-auth.usage')
+        .length,
+      0,
+    )
+    assert.equal(
+      nodes(component.tree).some((node) => node.type === UsageWindowRow),
+      false,
+    )
+  })
+})
+
+test('expanding one account reads only that account', async () => {
+  await withBrowser(async () => {
+    const accounts = [
+      { key: 'work', isDefault: true, alias: 'Work', groupListed: true },
+      {
+        key: 'personal',
+        isDefault: false,
+        account: 'me@example.com',
+        groupListed: true,
+      },
+    ]
+    const { component, calls } = sectionWith({
+      status: async () => ({
+        ok: true,
+        value: {
+          providers: {
+            ...PROVIDERS,
+            claude: { busy: false, accounts },
+          },
+        },
+      }),
+      usage: () => new Promise(() => {}),
+    })
+    await settle(component)
+    const header = nodes(component.tree).find(
+      (node) =>
+        node.type === 'button' &&
+        node.props['aria-expanded'] === false &&
+        text(node).includes('Claude · Work'),
+    )!
+    header.props.onClick()
+    await settle(component)
+    const usageCalls = calls.filter(
+      (call) => call.endpoint === 'subscriptions-auth.usage',
+    )
+    assert.equal(usageCalls.length, 1)
+    assert.equal(
+      (usageCalls[0]!.payload as { provider?: string; account?: string })
+        .account,
+      'work',
+    )
+    const detail = nodes(component.tree).find(
+      (node) => node.type === AccountRowDetail,
+    )
+    assert.equal(detail?.props.account.key, 'work')
+    assert.equal(detail?.props.usageLoading, true)
+  })
+})
+
 // The account row's usage block, rendered by the detail that owns it.
 
 function detailWith(
   usage: unknown,
-  options: { busy?: boolean; error?: string; detail?: string } = {},
+  options: { busy?: boolean; error?: string } = {},
 ) {
-  return OAuthProviderDetail({
+  return OAuthAccountDetail({
     t,
     provider: 'claude',
     status: {
       busy: false,
       accounts: [{ key: 'me', isDefault: true }],
-      ...(options.detail === undefined ? {} : { detail: options.detail }),
     },
-    error: undefined,
-    usages: usage === undefined ? {} : { 'claude:me': usage as never },
-    observedAt: { 'claude:me': 1 },
-    usageErrors:
-      options.error === undefined ? {} : { 'claude:me': options.error },
-    usageLoading: { 'claude:me': options.busy === true },
-    deviceCode: undefined,
-    copiedCode: false,
-    manualDraft: '',
+    account: { key: 'me', isDefault: true },
+    usage: usage === undefined ? undefined : (usage as never),
+    observedAt: 1,
+    usageError: options.error,
+    usageLoading: options.busy === true,
     resetBusy: false,
     resetAccount: undefined,
     resetMessage: '',
-    onManualDraft: () => undefined,
-    onManualSubmit: () => undefined,
-    onLogin: () => undefined,
-    onCancel: () => undefined,
     onLogout: () => undefined,
-    onSetDefault: () => undefined,
-    onCopyDeviceCode: () => undefined,
     onRefreshUsage: () => undefined,
     onManage: () => undefined,
     onPrepareReset: () => undefined,
@@ -749,9 +872,26 @@ const BUDGET_READING = {
   ],
 }
 
-test('a provider detail line still renders inside the row', () => {
-  const tree = detailWith(undefined, { detail: 'CLI 9.9.9 · latest on npm' })
-  assert.match(text(tree), /CLI 9\.9\.9 · latest on npm/)
+test('a provider detail line still renders in the provider entry', async () => {
+  await withBrowser(async () => {
+    const { component } = sectionWith({
+      status: async () => ({
+        ok: true,
+        value: {
+          providers: {
+            ...PROVIDERS,
+            claude: {
+              busy: false,
+              detail: 'CLI 9.9.9 · latest on npm',
+              accounts: [{ key: 'me', isDefault: true }],
+            },
+          },
+        },
+      }),
+    })
+    await settle(component)
+    assert.match(text(component.tree), /CLI 9\.9\.9 · latest on npm/)
+  })
 })
 
 test('a pending usage read renders the loading line, not a crash', () => {

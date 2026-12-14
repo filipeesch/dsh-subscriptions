@@ -1,16 +1,13 @@
 /**
- * One OAuth-session provider's controls, rendered inside its roster row.
- *
- * This is the card body the page always drew, lifted out unchanged so the roster
- * can hide it behind a disclosure: the accounts with their default selection and
- * sign-out, each account's usage windows and reset credits, adding an account,
- * the account manager, the waiting state with its device code and manual
- * fallback, and the provider's own error line. Every action is the page's — this
- * module runs none of them and holds no state, which is why it can be called
- * from the page's render instead of mounted as a child.
+ * One OAuth-session account's expanded controls, rendered inside its roster
+ * row: the account's identity and Manage action, its usage windows with
+ * Refresh and reset credits, and its sign-out. The account's own name, picker
+ * models, and pool membership live in the Manage dialog, not here. Every
+ * action is the page's — this module runs none of them and holds no state.
  */
 
 import type {
+  AccountStatus,
   ProviderStatus,
   ProviderUsage,
   SubscriptionsSectionInjected,
@@ -67,296 +64,171 @@ export function PlanWindowsAbsentNote({ t }: { t: Translate }) {
   return <p style={styles.statusLine}>{t('usagePlanWindowsAbsent')}</p>
 }
 
-export interface OAuthDetailProps {
+export interface OAuthAccountDetailProps {
   t: Translate
   provider: SubscriptionProvider
   status: ProviderStatus | undefined
-  error: string | undefined
-  usages: Record<string, ProviderUsage>
-  observedAt: Record<string, number>
-  usageErrors: Record<string, string>
-  usageLoading: Record<string, boolean>
-  deviceCode: { userCode: string; verificationUrl: string } | undefined
-  copiedCode: boolean
-  manualDraft: string
+  account: AccountStatus
+  usage: ProviderUsage | undefined
+  observedAt: number | undefined
+  usageError: string | undefined
+  usageLoading: boolean
   resetBusy: boolean
   resetAccount: string | undefined
   resetMessage: string
-  onManualDraft: (value: string) => void
-  onManualSubmit: () => void
-  onLogin: (method?: 'oauth' | 'keychain') => void
-  onCancel: () => void
   onLogout: (account: string, display: string) => void
-  onSetDefault: (account: string) => void
-  onCopyDeviceCode: (code: string) => void
   onRefreshUsage: (account: string) => void
   onManage: () => void
   onPrepareReset: (account: string) => void
 }
 
 /**
- * One provider's row body.
- * @param props - the provider's reported state and the page's actions.
- * @returns the accounts, usage, and actions the row expands to.
+ * One account's expanded row body.
+ * @param props - the account's reported state and the page's actions.
+ * @returns the identity, usage, and actions the account row expands to.
  */
-export function OAuthProviderDetail(props: OAuthDetailProps) {
-  const { t, status } = props
-  const busy = status?.busy === true
-  const deviceCode = props.deviceCode
-  const accounts = status?.accounts ?? []
+export function OAuthAccountDetail(props: OAuthAccountDetailProps) {
+  const { t, account } = props
+  const usage = props.usage
+  const shownWindows = visibleUsageWindows(
+    props.provider,
+    usage?.windows,
+    props.status?.visibleModels,
+  )
+  const display = account.account ?? account.key
+  const sortedCredits = [...(usage?.resetCredits ?? [])].sort(
+    (a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity),
+  )
+  const nextReset = sortedCredits.find(
+    (c) => c.expiresAt === undefined || c.expiresAt > Date.now(),
+  )
+  const resetBlock = usage ? resetActionBlock(usage) : 'resetUseRefresh'
+  const resetDisabled = props.resetBusy || resetBlock !== undefined
+  const onlyAccount = (props.status?.accounts.length ?? 1) <= 1
+  const plan = usage?.plan ?? account.plan
   return (
     <div style={styles.detail}>
-      {status?.clientVersion !== undefined && (
-        <span style={styles.clientVersion} title={t('clientVersionHint')}>
-          {clientVersionText(t, status.clientVersion)}
+      <div style={styles.accountHeader}>
+        <span style={styles.statusLine}>
+          {display}
+          {account.expiresAt !== undefined &&
+            ' · ' +
+              t('accountExpires', {
+                date: new Date(account.expiresAt).toLocaleString(),
+              })}
         </span>
-      )}
-      {status?.detail !== undefined && status.detail !== '' && (
-        <p style={styles.statusLine}>{status.detail}</p>
-      )}
-      {props.error !== undefined && (
-        <p style={styles.errorLine}>{props.error}</p>
-      )}
-      {accounts.map((account) => {
-        const usageKey = props.provider + ':' + account.key
-        const usage = props.usages[usageKey]
-        const shownWindows = visibleUsageWindows(
-          props.provider,
-          usage?.windows,
-          status?.visibleModels,
-        )
-        const usageError = props.usageErrors[usageKey]
-        const display = account.account ?? account.key
-        const sortedCredits = [...(usage?.resetCredits ?? [])].sort(
-          (a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity),
-        )
-        const nextReset = sortedCredits.find(
-          (c) => c.expiresAt === undefined || c.expiresAt > Date.now(),
-        )
-        const resetBlock = usage ? resetActionBlock(usage) : 'resetUseRefresh'
-        const resetDisabled = props.resetBusy || resetBlock !== undefined
-        // Providers without a usage endpoint answer supported:false — no block.
-        const showUsage =
-          usage?.supported !== false &&
-          (usage !== undefined ||
-            usageError !== undefined ||
-            props.usageLoading[usageKey] === true)
-        return (
-          <div key={account.key} style={styles.accountRow}>
-            <div style={styles.accountHeader}>
-              <button
-                type="button"
-                style={styles.starButton}
-                title={account.isDefault ? t('defaultBadge') : t('setDefault')}
-                onClick={() => {
-                  if (!account.isDefault) props.onSetDefault(account.key)
-                }}
-              >
-                {account.isDefault ? '★' : '☆'}
-              </button>
-              <span style={styles.accountName}>{display}</span>
-              {account.plan !== undefined && (
-                <span style={styles.usagePlan}>{account.plan}</span>
-              )}
-              {account.expiresAt !== undefined && (
-                <span style={styles.statusLine}>
-                  {t('accountExpires', {
-                    date: new Date(account.expiresAt).toLocaleString(),
-                  })}
-                </span>
-              )}
-              <button
-                type="button"
-                style={{ marginLeft: 'auto', flexShrink: 0 }}
-                onClick={() => props.onLogout(account.key, display)}
-              >
-                {t('logout')}
-              </button>
-            </div>
-            {showUsage && (
-              <div style={styles.usage}>
-                <div style={styles.usageHeader}>
-                  <span style={styles.usageTitle}>{t('usageTitle')}</span>
-                  {usage?.plan !== undefined && (
-                    <span style={styles.usagePlan}>
-                      {t('usagePlan', { plan: usage.plan })}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    style={styles.usageRefresh}
-                    disabled={props.usageLoading[usageKey] === true}
-                    onClick={() => props.onRefreshUsage(account.key)}
-                  >
-                    {t('usageRefresh')}
-                  </button>
-                </div>
-                {usage === undefined && usageError === undefined && (
-                  <p style={styles.statusLine}>{t('usageLoading')}</p>
-                )}
-                {usageError !== undefined && (
-                  <p style={styles.errorLine}>
-                    {t('usageError', { message: usageError })}
-                  </p>
-                )}
-                {usage?.windows !== undefined && usage.windows.length === 0 && (
-                  <p style={styles.statusLine}>{t('usageEmpty')}</p>
-                )}
-                {usage?.windows !== undefined &&
-                  usage.windows.length > 0 &&
-                  shownWindows.length === 0 && (
-                    <p style={styles.statusLine}>{t('usageNoVisibleModels')}</p>
-                  )}
-                {shownWindows.map((window, index) => (
-                  <UsageWindowRow
-                    key={index}
-                    window={window}
-                    t={t}
-                    observedAt={props.observedAt[usageKey]}
-                    stale={usageError !== undefined || usage.stale === true}
-                  />
-                ))}
-                {usage?.planWindowsAbsent === true &&
-                  shownWindows.some(
-                    (window) => window.usedAmount !== undefined,
-                  ) && <PlanWindowsAbsentNote t={t} />}
-                {(props.provider === 'codex' || props.provider === 'claude') &&
-                  usage?.resetCreditsError !== undefined && (
-                    <ResetCreditsErrorLine
-                      provider={props.provider}
-                      message={usage.resetCreditsError}
-                      t={t}
-                    />
-                  )}
-                {(props.provider === 'codex' || props.provider === 'claude') &&
-                  showsResetCredits(props.provider, usage?.resetCredits) && (
-                    <ResetCreditsDisclosure
-                      mode={props.provider === 'claude' ? 'grants' : 'credits'}
-                      credits={sortedCredits}
-                      t={t}
-                      {...(nextReset !== undefined
-                        ? { nextCredit: nextReset }
-                        : {})}
-                      {...(props.provider === 'codex'
-                        ? {
-                            useAction: {
-                              accountKey: account.key,
-                              busy:
-                                props.resetBusy &&
-                                props.resetAccount === account.key,
-                              disabled: resetDisabled,
-                              title: t(
-                                props.resetBusy
-                                  ? 'resetUseChecking'
-                                  : (resetBlock ?? 'resetUseReady'),
-                              ),
-                              label: t('resetUseButton'),
-                              onUse: () => {
-                                if (!resetDisabled)
-                                  props.onPrepareReset(account.key)
-                              },
-                            },
-                          }
-                        : {})}
-                      {...(props.resetAccount === account.key &&
-                      props.resetMessage !== ''
-                        ? { statusMessage: props.resetMessage }
-                        : {})}
-                    />
-                  )}
-              </div>
-            )}
-          </div>
-        )
-      })}
-      <div style={styles.actions}>
-        {!busy && accounts.length === 0 && (
-          <button type="button" onClick={() => props.onLogin()}>
-            {t('login')}
-          </button>
-        )}
-        {!busy && accounts.length > 0 && props.provider === 'claude' && (
-          <>
-            <button type="button" onClick={() => props.onLogin('oauth')}>
-              {t('addAccountOAuth')}
-            </button>
-            <button type="button" onClick={() => props.onLogin('keychain')}>
-              {t('addAccountKeychain')}
-            </button>
-          </>
-        )}
-        {!busy && accounts.length > 0 && props.provider !== 'claude' && (
-          <button type="button" onClick={() => props.onLogin()}>
-            {t('addAccount')}
-          </button>
-        )}
-        {/* Login and cancellation must not race a second settings writer. */}
-        {!busy && (
+        <button
+          type="button"
+          style={styles.accountManageButton}
+          aria-haspopup="dialog"
+          onClick={() => props.onManage()}
+        >
+          {t('accountsManage')}
+        </button>
+      </div>
+      <div style={styles.usage}>
+        <div style={styles.usageHeader}>
+          <span style={styles.usageTitle}>{t('usageTitle')}</span>
+          {plan !== undefined && (
+            <span style={styles.usagePlan}>{t('usagePlan', { plan })}</span>
+          )}
           <button
             type="button"
-            aria-haspopup="dialog"
-            onClick={() => props.onManage()}
+            style={styles.usageRefresh}
+            disabled={props.usageLoading}
+            onClick={() => props.onRefreshUsage(account.key)}
           >
-            {t('accountsManage')}
+            {t('usageRefresh')}
           </button>
-        )}
-        {busy && (
-          <button type="button" onClick={() => props.onCancel()}>
-            {t('cancel')}
-          </button>
-        )}
-      </div>
-      {!busy && accounts.length > 0 && (
-        // Claude is the one provider with two ways to add an account, so it
-        // needs the hint that names both; every other provider keeps the
-        // browser-only wording.
-        <p style={styles.statusLine}>
-          {t(
-            props.provider === 'claude'
-              ? 'addAccountHintClaude'
-              : 'addAccountHint',
-          )}
-        </p>
-      )}
-      {busy && deviceCode !== undefined && (
-        <div style={styles.deviceCode}>
-          <span style={styles.statusLine}>{t('deviceCodePrompt')}</span>
-          <span style={styles.deviceCodeText}>{deviceCode.userCode}</span>
-          <div style={styles.actions}>
-            <button
-              type="button"
-              onClick={() => props.onCopyDeviceCode(deviceCode.userCode)}
-            >
-              {props.copiedCode ? t('deviceCodeCopied') : t('deviceCodeCopy')}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                window.open(deviceCode.verificationUrl, '_blank', 'noopener')
-              }}
-            >
-              {t('deviceCodeOpenPage')}
-            </button>
-          </div>
         </div>
-      )}
-      {busy && deviceCode === undefined && (
-        <details style={styles.manual}>
-          <summary>{t('manualSummary')}</summary>
-          <div style={styles.manualRow}>
-            <input
-              style={styles.manualInput}
-              value={props.manualDraft}
-              placeholder={t('manualPlaceholder')}
-              aria-label={t('manualPlaceholder')}
-              onChange={(event) => props.onManualDraft(event.target.value)}
+        {usage === undefined &&
+          props.usageError === undefined &&
+          props.usageLoading && (
+            <p style={styles.statusLine}>{t('usageLoading')}</p>
+          )}
+        {props.usageError === undefined &&
+          !props.usageLoading &&
+          (usage === undefined || usage.supported === false) && (
+            <p style={styles.statusLine}>{t('usageUnavailable')}</p>
+          )}
+        {props.usageError !== undefined && (
+          <p style={styles.errorLine}>
+            {t('usageError', { message: props.usageError })}
+          </p>
+        )}
+        {usage?.windows !== undefined && usage.windows.length === 0 && (
+          <p style={styles.statusLine}>{t('usageEmpty')}</p>
+        )}
+        {usage?.windows !== undefined &&
+          usage.windows.length > 0 &&
+          shownWindows.length === 0 && (
+            <p style={styles.statusLine}>{t('usageNoVisibleModels')}</p>
+          )}
+        {shownWindows.map((window, index) => (
+          <UsageWindowRow
+            key={index}
+            window={window}
+            t={t}
+            observedAt={props.observedAt}
+            stale={props.usageError !== undefined || usage?.stale === true}
+          />
+        ))}
+        {usage?.planWindowsAbsent === true &&
+          shownWindows.some((window) => window.usedAmount !== undefined) && (
+            <PlanWindowsAbsentNote t={t} />
+          )}
+        {(props.provider === 'codex' || props.provider === 'claude') &&
+          usage?.resetCreditsError !== undefined && (
+            <ResetCreditsErrorLine
+              provider={props.provider}
+              message={usage.resetCreditsError}
+              t={t}
             />
-            <button type="button" onClick={() => props.onManualSubmit()}>
-              {t('submit')}
-            </button>
-          </div>
-        </details>
-      )}
+          )}
+        {(props.provider === 'codex' || props.provider === 'claude') &&
+          showsResetCredits(props.provider, usage?.resetCredits) && (
+            <ResetCreditsDisclosure
+              mode={props.provider === 'claude' ? 'grants' : 'credits'}
+              credits={sortedCredits}
+              t={t}
+              {...(nextReset !== undefined ? { nextCredit: nextReset } : {})}
+              {...(props.provider === 'codex'
+                ? {
+                    useAction: {
+                      accountKey: account.key,
+                      busy:
+                        props.resetBusy && props.resetAccount === account.key,
+                      disabled: resetDisabled,
+                      title: t(
+                        props.resetBusy
+                          ? 'resetUseChecking'
+                          : (resetBlock ?? 'resetUseReady'),
+                      ),
+                      label: t('resetUseButton'),
+                      onUse: () => {
+                        if (!resetDisabled) props.onPrepareReset(account.key)
+                      },
+                    },
+                  }
+                : {})}
+              {...(props.resetAccount === account.key &&
+              props.resetMessage !== ''
+                ? { statusMessage: props.resetMessage }
+                : {})}
+            />
+          )}
+      </div>
+      <div style={styles.accountFooter}>
+        <button
+          type="button"
+          style={styles.accountSignOut}
+          onClick={() => props.onLogout(account.key, display)}
+        >
+          {t(onlyAccount ? 'accountSignOutOne' : 'accountSignOut', {
+            account: display,
+          })}
+        </button>
+      </div>
     </div>
   )
 }
