@@ -79,6 +79,8 @@ export const en = {
   addAccountKeychain: 'Import Claude Code',
   addAccountHint:
     'Browser authorization signs in whichever account the browser currently uses — switch accounts there first (or use an incognito window with the manual code below) to add a different one.',
+  addAccountHintClaude:
+    'Browser authorization signs in whichever account the browser currently uses; an incognito window with the manual code adds a different one, and importing from Claude Code adds the account the Claude CLI is logged in as.',
   login: 'Log in',
   cancel: 'Cancel',
   logout: 'Log out',
@@ -536,6 +538,8 @@ export const zh = {
   addAccountKeychain: '导入 Claude Code',
   addAccountHint:
     '浏览器授权以浏览器当前登录的账号为准；要添加不同账号，请先在浏览器里切换账号，或用无痕窗口走下方手动授权码。',
+  addAccountHintClaude:
+    '浏览器授权以浏览器当前登录的账号为准；用无痕窗口走手动授权码可以添加另一个账号，从 Claude Code 导入则添加 Claude CLI 当前登录的账号。',
   login: '登录',
   cancel: '取消',
   logout: '退出登录',

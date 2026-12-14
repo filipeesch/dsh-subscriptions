@@ -14,6 +14,11 @@ import { hostFetch } from '../http.js'
 import { defaultEffortOf } from '../model-defaults.js'
 import { refreshClaudeSynced } from '../auth/claude-code-creds.js'
 import type {
+  ClaudeCodeSyncOptions,
+  ClaudeIdentity,
+} from '../auth/claude-code-creds.js'
+import type {
+  AccountEntry,
   AntigravitySession,
   ClaudeSession,
   CodexSession,
@@ -36,6 +41,7 @@ import type { RateLimitWait } from './rate-limit.js'
 import {
   ClaudeAdapter,
   CLAUDE_PREEMPT_MS,
+  fetchClaudeProfile,
   fetchClaudeUsage,
   isClaudePermanentRefreshError,
   refreshClaude,
@@ -173,23 +179,65 @@ export function buildCodexProvider(deps: ProviderBuildDeps): BuiltProvider {
   }
 }
 
+/**
+ * The refresh a keychain-bound Claude account uses: Claude Code's store, with
+ * its credentials adopted only when the profile endpoint attributes their token
+ * to this account, and the e-mail learned for an account that still lacks one.
+ *
+ * @param accounts - the provider's stored accounts. A session without an e-mail
+ *   can only be compared when it is the sole account, which is what allows a
+ *   legacy import to keep syncing.
+ * @param seams - injected credential store and profile lookups (tests).
+ * @param doRefresh - the OAuth grant; defaults to the provider's own.
+ * @returns the refresh to hand a keychain-bound account's TokenManager.
+ */
+export function syncedClaudeRefresh(
+  accounts: () => Promise<readonly AccountEntry<ClaudeSession>[]>,
+  seams: ClaudeCodeSyncOptions = {},
+  doRefresh: (session: ClaudeSession) => Promise<ClaudeSession> = refreshClaude,
+): (session: ClaudeSession) => Promise<ClaudeSession> {
+  const readProfile = seams.readProfile ?? fetchClaudeProfile
+  return async (session) => {
+    const next = await refreshClaudeSynced(session, doRefresh, {
+      ...seams,
+      readProfile,
+      // Two accounts mean the CLI's credentials may belong to either one.
+      isSoleAccount: async () => (await accounts()).length <= 1,
+    })
+    // A keychain import made before identity was stored has no e-mail, so every
+    // later import and browser sign-in of it would key by token hash. Learn the
+    // label from the token that just proved usable, and leave the key alone: the
+    // stored entry keeps the key it was written under.
+    if (next.emailAddress !== undefined) return next
+    let identity: ClaudeIdentity = {}
+    try {
+      identity = await readProfile(next.accessToken)
+    } catch {
+      // Learning the label is best effort: the refreshed tokens stay usable.
+    }
+    return { ...next, ...identity }
+  }
+}
+
 /** Build the Claude subscription route. */
 export function buildClaudeProvider(deps: ProviderBuildDeps): BuiltProvider {
-  const tokens = new AccountTokenManager<ClaudeSession>({
-    provider: 'claude',
-    displayName: 'Claude (Subscription)',
-    makeOptions: () => ({
-      preemptMs: CLAUDE_PREEMPT_MS,
-      // Only keychain-imported accounts sync with Claude Code's own
-      // credential store; OAuth accounts refresh standalone so several
-      // accounts never fight over the Keychain entry.
-      refresh: (session) =>
-        session.keychainBound === true
-          ? refreshClaudeSynced(session, refreshClaude)
-          : refreshClaude(session),
-      isPermanent: isClaudePermanentRefreshError,
-    }),
-  })
+  const tokens: AccountTokenManager<ClaudeSession> =
+    new AccountTokenManager<ClaudeSession>({
+      provider: 'claude',
+      displayName: 'Claude (Subscription)',
+      makeOptions: () => ({
+        preemptMs: CLAUDE_PREEMPT_MS,
+        // Only keychain-imported accounts sync with Claude Code's own
+        // credential store; OAuth accounts refresh standalone so several
+        // accounts never fight over the Keychain entry. The sync takes Claude
+        // Code's session only for the account it belongs to.
+        refresh: (session) =>
+          session.keychainBound === true
+            ? syncedClaudeRefresh(() => tokens.list())(session)
+            : refreshClaude(session),
+        isPermanent: isClaudePermanentRefreshError,
+      }),
+    })
   const usage: UsageFetcher = async (account, signal) =>
     fetchClaudeUsage(await tokens.session(account), hostFetch, signal, () =>
       deps.claudeVersion.resolve(),

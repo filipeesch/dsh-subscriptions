@@ -204,8 +204,11 @@ export class AccountTokenManager<S extends TimedSession> {
       list: () => listAccounts(provider) as Promise<AccountEntry<S>[]>,
       get: (account) =>
         getAccountSession(provider, account) as Promise<S | undefined>,
-      save: (account, session) =>
-        saveAccountSession(provider, account, session as never),
+      // The stored key is not needed here: the manager rebinds through the
+      // recorded alias, and a refresh never moves an existing account's key.
+      save: async (account, session) => {
+        await saveAccountSession(provider, account, session as never)
+      },
       remove: (account) => deleteAccountSession(provider, account),
       resolve: (account) => resolveAccountKey(provider, account),
     }

@@ -134,6 +134,7 @@ import {
   ClaudeAdapter,
   claudeFlow,
   exchangeClaudeCode,
+  fetchClaudeProfile,
   fetchClaudeUsage,
 } from './providers/claude.js'
 import { grokFlow, exchangeGrokCode, fetchGrokUsage } from './providers/grok.js'
@@ -511,6 +512,30 @@ function accountOf(
   }
 }
 
+/**
+ * Fill the identity a Claude session lacks from the account profile. A value
+ * the session already carries wins: the profile is best effort, and a stored
+ * label is what the account's key and its Settings row were built from.
+ * @param session - the session as read.
+ * @param profile - what the profile endpoint reported for its token.
+ * @returns the session with every field it was missing.
+ */
+function withProfileIdentity(
+  session: ClaudeSession,
+  profile: Pick<ClaudeSession, 'emailAddress' | 'subscriptionType'>,
+): ClaudeSession {
+  return {
+    ...session,
+    ...(session.emailAddress === undefined && profile.emailAddress !== undefined
+      ? { emailAddress: profile.emailAddress }
+      : {}),
+    ...(session.subscriptionType === undefined &&
+    profile.subscriptionType !== undefined
+      ? { subscriptionType: profile.subscriptionType }
+      : {}),
+  }
+}
+
 /** The plan name a stored session carries, when the provider told us. */
 function planOf(
   provider: ProviderId,
@@ -597,6 +622,17 @@ export class SubscriptionsAuthController implements AuthController {
      */
     private readonly readClaudeCreds: () =>
       ClaudeSession | undefined = readClaudeCodeCredentials,
+    /**
+     * Reads the account profile for one Claude token. Constructor-injected for
+     * the same reason as the credential reader: the import path must be
+     * testable without reaching the provider. The default is the provider's own
+     * best-effort lookup, which answers `{}` instead of throwing.
+     */
+    private readonly readClaudeProfile: (
+      accessToken: string,
+    ) => Promise<
+      Pick<ClaudeSession, 'emailAddress' | 'subscriptionType'>
+    > = fetchClaudeProfile,
     /**
      * The pool's usage cache, when the pool is enabled. Routing `usage`
      * through it (instead of the raw fetcher) means the Settings page shares
@@ -725,14 +761,31 @@ export class SubscriptionsAuthController implements AuthController {
         // it is still waiting for its code or already exchanging one; the
         // cancel on top of that frees the listener, so `busy` clears and the
         // still-open browser tab cannot finish the flow.
-        this.claim('claude')
+        const claim = this.claim('claude')
         this.flows.pending('claude')?.cancel()
+        // The profile names the account the imported token belongs to, which is
+        // what lets an import of an account stored under another key update it
+        // instead of adding a second entry. Its failure cannot cost the import:
+        // the account is then keyed by its token hash, as before. The lookup is
+        // the one await between claiming and writing, so the claim is checked
+        // again below: a logout or a second login that landed meanwhile owns the
+        // session, not this click.
+        const profile = await this.readClaudeProfile(
+          imported.accessToken,
+        ).catch(() => ({}))
+        if (this.claims.get('claude') !== claim) return { authorizeUrl: '' }
         // Keychain imports are bound: only they sync refreshes back to
         // Claude Code's credential store.
-        const session: ClaudeSession = { ...imported, keychainBound: true }
-        await this.persist('claude', session)
+        const session: ClaudeSession = {
+          ...withProfileIdentity(imported, profile),
+          keychainBound: true,
+        }
+        const stored = await this.persist('claude', session)
         this.lastError.delete('claude')
-        this.onAuthChanged('claude', accountKeyOf('claude', session))
+        // Announce the key the write landed on: an import can merge into an
+        // account stored under another key, and that account's cached catalog,
+        // pool health, and usage are what must be dropped.
+        this.onAuthChanged('claude', stored)
         return { authorizeUrl: '' }
       }
       if (method === 'keychain') {
@@ -821,9 +874,9 @@ export class SubscriptionsAuthController implements AuthController {
       // called, so a claim arriving after the check is ordered after this
       // write too.
       if (this.claims.get(provider) !== claim) return
-      await this.persist(provider, session)
+      const stored = await this.persist(provider, session)
       this.lastError.delete(provider)
-      this.onAuthChanged(provider, accountKeyOf(provider, session))
+      this.onAuthChanged(provider, stored)
     } catch (error) {
       // A failure is as stale as a success would have been: whoever claimed
       // the session while the exchange ran owns what the card shows, so a
@@ -850,9 +903,9 @@ export class SubscriptionsAuthController implements AuthController {
     try {
       const githubToken = await attempt.waitToken()
       const session = await completeCopilotLogin(githubToken)
-      await this.persist(provider, session)
+      const stored = await this.persist(provider, session)
       this.lastError.delete(provider)
-      this.onAuthChanged(provider, accountKeyOf(provider, session))
+      this.onAuthChanged(provider, stored)
     } catch (error) {
       // A user-cancelled attempt is not a failure worth surfacing.
       if (!(error instanceof Error && error.message === 'login cancelled')) {
@@ -908,9 +961,18 @@ export class SubscriptionsAuthController implements AuthController {
     }
   }
 
-  private persist(provider: ProviderId, session: StoredSession): Promise<void> {
-    // Keyed by the account's stable identity: re-logging the same account
-    // updates in place, a different account appends.
+  /**
+   * Store one session under its account's stable identity: re-logging the same
+   * account updates in place, a different account appends.
+   * @param provider - the provider route.
+   * @param session - the session to store.
+   * @returns the key it was stored under, which the store may redirect to an
+   *   existing account that already claims the same identity.
+   */
+  private persist(
+    provider: ProviderId,
+    session: StoredSession,
+  ): Promise<string> {
     return saveAccountSession(
       provider,
       accountKeyOf(provider, session),

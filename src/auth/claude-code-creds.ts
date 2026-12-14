@@ -222,26 +222,213 @@ export function writeBackClaudeCodeCredentials(
   }
 }
 
+/** The identity fields the profile endpoint reports for one access token. */
+export type ClaudeIdentity = Pick<
+  ClaudeSession,
+  'emailAddress' | 'subscriptionType'
+>
+
+/** Injected seams for {@link refreshClaudeSynced}, defaulting to the real store. */
+export interface ClaudeCodeSyncOptions {
+  /** Read Claude Code's own stored session. */
+  readCredentials?: () => ClaudeSession | undefined
+  /** Persist a refreshed session back to Claude Code's store. */
+  writeBack?: (next: ClaudeSession, expectedPriorAccessToken: string) => boolean
+  /**
+   * Identity of one access token, from the provider's profile endpoint.
+   * Absent means identity cannot be established, so credentials that differ
+   * from the stored session's are never adopted.
+   */
+  readProfile?: (accessToken: string) => Promise<ClaudeIdentity>
+  /**
+   * Whether the stored session is this installation's only Claude account.
+   * Absent reads as false, so unverifiable credentials are never adopted.
+   */
+  isSoleAccount?: () => Promise<boolean>
+}
+
+/** How much of the session's remaining life still counts as usable. */
+const FRESH_MARGIN_MS = 60_000
+
+/** Whether a session serves a request without a refresh. */
+function isFresh(session: ClaudeSession): boolean {
+  return session.expiresAt > Date.now() + FRESH_MARGIN_MS
+}
+
+/**
+ * Keep what a stored session carries that a refresh or Claude Code's store does
+ * not return. Dropping a known e-mail would strand the account's key and lose
+ * its label in Settings; dropping `keychainBound` would end the sync this
+ * module exists for, because only a bound account consults the store at all.
+ */
+function keepIdentity(
+  next: ClaudeSession,
+  known: ClaudeSession,
+): ClaudeSession {
+  return {
+    ...next,
+    ...(next.emailAddress === undefined && known.emailAddress !== undefined
+      ? { emailAddress: known.emailAddress }
+      : {}),
+    ...(next.subscriptionType === undefined &&
+    known.subscriptionType !== undefined
+      ? { subscriptionType: known.subscriptionType }
+      : {}),
+    ...(next.keychainBound === undefined && known.keychainBound !== undefined
+      ? { keychainBound: known.keychainBound }
+      : {}),
+  }
+}
+
+/** Whether a profile's e-mail names the stored account, ignoring case. */
+function sameAccount(email: string | undefined, known: string): boolean {
+  return email !== undefined && email.toLowerCase() === known.toLowerCase()
+}
+
+/**
+ * One refresh at a time, because every Claude account in this installation
+ * reads and writes the same Claude Code credential store. The background sync
+ * timer starts a refresh per bound account without waiting for the previous
+ * one, so two accounts would otherwise read the CLI's single-use refresh token
+ * and the second spend would be rejected — costing an account that still works
+ * its session.
+ */
+let syncChain: Promise<unknown> = Promise.resolve()
+
+/**
+ * Run one refresh after every refresh already queued, so the credential read
+ * inside it sees what the previous one wrote back.
+ * @param run - the whole refresh, credential read included.
+ * @returns whatever `run` returns.
+ */
+function serializeSync<T>(run: () => Promise<T>): Promise<T> {
+  const next = syncChain.then(run, run)
+  syncChain = next.then(
+    () => undefined,
+    () => undefined,
+  )
+  return next
+}
+
 /**
  * Refresh a Claude session, first checking whether Claude Code's own store
  * already holds a fresher token (rotated by the `claude` CLI or another
  * consumer) before hitting the OAuth endpoint ourselves — and writing our own
  * refresh back to that store so every consumer of the account stays synced.
+ *
+ * With several subscriptions on one machine the store belongs to whichever
+ * account the CLI is logged in as, so its credentials replace the stored
+ * session only when the profile endpoint attributes their token to the same
+ * e-mail. Another account's credentials are left for that account: this one
+ * refreshes with its own refresh token and writes nothing back. A source token
+ * that cannot be refreshed establishes no identity either, and is not this
+ * account's failure.
+ *
+ * Refreshes are serialised process-wide because they share that one store; a
+ * caller therefore sees the rotation the previous refresh wrote back.
+ *
  * @param session - the session TokenManager wants refreshed.
  * @param doRefresh - the actual OAuth refresh-token grant (network call).
- * @returns the freshest available session.
+ * @param options - injected credential store, profile lookup, and account count.
+ * @returns the freshest session this account may use.
  */
-export async function refreshClaudeSynced(
+export function refreshClaudeSynced(
   session: ClaudeSession,
   doRefresh: (session: ClaudeSession) => Promise<ClaudeSession>,
+  options: ClaudeCodeSyncOptions = {},
 ): Promise<ClaudeSession> {
-  const fromSource = readClaudeCodeCredentials()
-  const base =
-    fromSource !== undefined && fromSource.accessToken !== session.accessToken
-      ? fromSource
-      : session
-  if (base.expiresAt > Date.now() + 60_000) return base
-  const next = await doRefresh(base)
-  writeBackClaudeCodeCredentials(next, base.accessToken)
-  return next
+  return serializeSync(() => refreshClaudeLocked(session, doRefresh, options))
+}
+
+/**
+ * The resolution order documented on {@link refreshClaudeSynced}, run inside
+ * the store lock.
+ * @param session - the session TokenManager wants refreshed.
+ * @param doRefresh - the OAuth refresh-token grant.
+ * @param options - injected credential store, profile lookup, and account count.
+ * @returns the freshest session this account may use.
+ */
+async function refreshClaudeLocked(
+  session: ClaudeSession,
+  doRefresh: (session: ClaudeSession) => Promise<ClaudeSession>,
+  options: ClaudeCodeSyncOptions,
+): Promise<ClaudeSession> {
+  const read = options.readCredentials ?? readClaudeCodeCredentials
+  const writeBack = options.writeBack ?? writeBackClaudeCodeCredentials
+  const readProfile =
+    options.readProfile ?? ((): Promise<ClaudeIdentity> => Promise.resolve({}))
+  const fromSource = read()
+
+  /** The identity of one token; a failed lookup leaves it unestablished. */
+  const identityOf = async (accessToken: string): Promise<ClaudeIdentity> => {
+    try {
+      return await readProfile(accessToken)
+    } catch {
+      return {}
+    }
+  }
+
+  /** Refresh the stored session with its own grant; the CLI's store is not ours to touch. */
+  const ownRefresh = async (): Promise<ClaudeSession> => {
+    if (isFresh(session)) return session
+    return keepIdentity(await doRefresh(session), session)
+  }
+
+  /**
+   * Treat Claude Code's credentials as this account's, as a single-account
+   * installation always has: adopt a valid token, and refresh plus write back
+   * an expired one so the CLI keeps the rotation it started.
+   */
+  const adoptSource = async (source: ClaudeSession): Promise<ClaudeSession> => {
+    if (isFresh(source)) return keepIdentity(source, session)
+    const next = await doRefresh(source)
+    writeBack(next, source.accessToken)
+    return keepIdentity(next, session)
+  }
+
+  // Nothing in the store, or the token the session already carries: this is the
+  // account's own rotation, so the single-account behavior applies in full.
+  if (
+    fromSource === undefined ||
+    fromSource.accessToken === session.accessToken
+  ) {
+    if (isFresh(session)) return session
+    const next = await doRefresh(session)
+    writeBack(next, session.accessToken)
+    return keepIdentity(next, session)
+  }
+
+  const known = session.emailAddress
+  if (known === undefined) {
+    // Nothing to compare the credentials against. Only a sole Claude account
+    // may keep adopting them; beside another account they may be that one's.
+    const sole = (await options.isSoleAccount?.()) ?? false
+    return sole ? adoptSource(fromSource) : ownRefresh()
+  }
+
+  if (isFresh(fromSource)) {
+    const identity = await identityOf(fromSource.accessToken)
+    return sameAccount(identity.emailAddress, known)
+      ? keepIdentity(fromSource, session)
+      : ownRefresh()
+  }
+
+  // The CLI's token expired: refreshing it is the only way to learn which
+  // account it belongs to, and the result goes back to the store because the
+  // CLI started that rotation. Only a matching account keeps it.
+  let rotated: ClaudeSession
+  try {
+    rotated = await doRefresh(fromSource)
+  } catch {
+    // The CLI's token was never this account's, so its rejection says nothing
+    // about this login: identity stays unestablished and the stored account
+    // refreshes with its own token. Letting the error escape would classify
+    // this account as permanently failed and delete a session that still works.
+    return ownRefresh()
+  }
+  writeBack(rotated, fromSource.accessToken)
+  const identity = await identityOf(rotated.accessToken)
+  return sameAccount(identity.emailAddress, known)
+    ? keepIdentity(rotated, session)
+    : ownRefresh()
 }

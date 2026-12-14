@@ -614,6 +614,7 @@ test('usage(): delegates to the pool usage cache, which withholds retries throug
     () => undefined,
     { codex: unreachableFetcher },
     undefined,
+    undefined,
     poolUsage,
   )
   await assert.rejects(
@@ -650,6 +651,7 @@ test('usage(): a manual (forced) refresh bypasses a fresh cached snapshot, not a
     () => undefined,
     { codex: unreachableFetcher },
     undefined,
+    undefined,
     poolUsage,
   )
   await controller.usage('codex', 'a1', new AbortController().signal)
@@ -672,6 +674,7 @@ test('usage(): a forced refresh fires the onUsageForced callback once with (prov
     () => {},
     () => undefined,
     { codex: unreachableFetcher },
+    undefined,
     undefined,
     poolUsage,
     {},
@@ -713,6 +716,7 @@ test('usage(): a forced refresh fires the callback before the fetch and even whe
     () => undefined,
     { codex: unreachableFetcher },
     undefined,
+    undefined,
     poolUsage,
     {},
     {},
@@ -750,6 +754,7 @@ test('usage(): the controller preserves reset credits and optional lookup errors
     () => {},
     () => undefined,
     { codex: unreachableFetcher },
+    undefined,
     undefined,
     tracker,
   )
@@ -825,6 +830,7 @@ test('reset RPC requires a prepared account-bound ticket and surfaces ambiguous 
     () => {},
     () => undefined,
     {},
+    undefined,
     undefined,
     undefined,
     {},

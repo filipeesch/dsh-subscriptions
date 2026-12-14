@@ -759,6 +759,9 @@ export function assembleRpc(deps: RpcDeps): void {
       resolveAttachments,
       usageFetchers,
       undefined,
+      // The import reads each token's profile through the provider's own
+      // lookup, which is the default here.
+      undefined,
       poolUsage,
       config.antigravity,
       {
