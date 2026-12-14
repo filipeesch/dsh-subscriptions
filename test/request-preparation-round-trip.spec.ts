@@ -885,8 +885,19 @@ test('two Claude accounts route an ordinary model through the default account on
     'the default account served the ordinary model and the spare was not used',
   )
   assert.match(JSON.stringify(requests[1]!.body), /echo:hi/)
-  assert.equal(defaultCatalogCalls, 0)
-  heldDefaultCatalog.settle(new Response('', { status: 503 }))
+  // The route listing refreshes the default's stale catalog behind the turn;
+  // release that held refresh inside the test so no request outlives the mock.
+  await waitUntil(() => defaultCatalogCalls >= 1)
+  assert.equal(
+    defaultCatalogCalls,
+    1,
+    'the stale default catalog refreshed behind the request',
+  )
+  heldDefaultCatalog.settle(
+    Response.json({
+      data: [{ id: CLAUDE_MODEL, display_name: 'Claude Opus 5.5' }],
+    }),
+  )
 })
 
 test('a default Codex pool sends the tool result while the stale catalog refresh is held', async (t) => {
