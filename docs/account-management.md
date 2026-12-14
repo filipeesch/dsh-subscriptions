@@ -41,3 +41,35 @@ account when unavailable.
 These controls govern LLM model routing only. Image/video generation, X search,
 and agents explicitly selecting other models retain their own routing policies.
 This feature is not a session-wide privacy-isolation guarantee.
+
+## Adding a second Claude subscription
+
+A personal and a company Claude subscription can both live in this installation.
+Add the second account one of two ways:
+
+- **Browser authorization** signs in whichever account the browser currently
+  uses. To add a different one, start the flow from the Claude row in an
+  incognito window and paste the manual code there.
+- **Import Claude Code** adds the account the `claude` CLI is logged in as. Log
+  the CLI in as the account you want first.
+
+Accounts are labelled by the e-mail the provider's profile endpoint reports for
+their token, and that e-mail is the account's identity: signing the same
+subscription in again, through the browser or an import, updates that account
+instead of adding a second one. The label appears on the row and in the model
+picker; the alias in Manage is a separate, editable name.
+
+While the CLI is logged in as another account, the plugin leaves that account's
+credentials alone and refreshes the stored account with its own refresh token,
+so each subscription keeps its own quota. When the CLI's own token has expired,
+the plugin refreshes it once and writes the result back to Claude Code's store:
+that rotation belongs to the CLI's account, which would otherwise be logged out.
+
+Two limits matter:
+
+- Browser authorization follows the browser's session. The OAuth flow cannot
+  force the provider's account chooser, so a second account added that way
+  depends on the window the flow starts from.
+- Claude Code's credential store holds one account at a time. An account
+  imported before identity was stored shows its token hash until its first
+  refresh or the next import of that account.

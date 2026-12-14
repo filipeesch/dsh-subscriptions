@@ -150,8 +150,9 @@ export interface AccountEntry<S> {
  * existed. Logging the same account in again lands on the same key, so a
  * re-login updates in place instead of duplicating. (The hash fallback can
  * miss that dedup once for a legacy session re-logged with a now-known
- * identity — the duplicate is visible on the Settings page and can simply
- * be logged out.)
+ * identity. Claude closes that gap on write, matching a stored e-mail — see
+ * {@link claudeEmailKey}; the other providers' duplicate is visible on the
+ * Settings page and can simply be logged out.)
  * @param provider - the provider route.
  * @param session - the session to key.
  * @returns the account map key.
@@ -315,6 +316,33 @@ function reconcileCodexIdentity(
   }
   if (entry.default === emailKey) entry.default = userKey
   return userKey
+}
+
+/**
+ * Find the stored key of the Claude account an e-mail identifies, ignoring case
+ * because the label reached the store from more than one source.
+ *
+ * Claude keys on the e-mail when a session carries one and on a refresh-token
+ * hash before that, so a NEW entry for a hash-keyed account that already
+ * learned its e-mail would otherwise duplicate it. The matching entry keeps its
+ * key: moving it would change the identity an independent model entry and a
+ * pool allowlist are bound to, and a write to an existing key never redirects
+ * (see {@link saveAccountSession}).
+ * @param entry - the provider's stored accounts.
+ * @param email - the identity the session being written reports.
+ * @returns the matching key, or undefined when no stored account claims it.
+ */
+function claudeEmailKey(
+  entry: ProviderAccounts<ClaudeSession>,
+  email: string | undefined,
+): string | undefined {
+  if (email === undefined) return undefined
+  const wanted = email.toLowerCase()
+  for (const [key, stored] of Object.entries(entry.accounts)) {
+    const known = stored.emailAddress
+    if (known !== undefined && known.toLowerCase() === wanted) return key
+  }
+  return undefined
 }
 
 function migrateCodex(entry: ProviderAccounts<CodexSession>): void {
@@ -627,6 +655,9 @@ export async function getAccountSession<K extends ProviderId>(
  * @param account - the account key (see {@link accountKeyOf}).
  * @param session - the fresh session from a login or refresh.
  * @param path - store file path; defaults to {@link authFilePath}.
+ * @returns the key the session was stored under. It differs from `account` only
+ *   when a new Claude entry's identity belongs to a stored account, so a caller
+ *   that announces the write must use this value rather than its own key.
  * @throws when the session is missing accessToken/refreshToken/expiresAt.
  */
 export async function saveAccountSession<K extends ProviderId>(
@@ -634,9 +665,9 @@ export async function saveAccountSession<K extends ProviderId>(
   account: string,
   session: SessionOf<K>,
   path = authFilePath(),
-): Promise<void> {
+): Promise<string> {
   assertSessionShape(provider, account, session)
-  return serialize(path, async () => {
+  return serialize(path, async (): Promise<string> => {
     const store = await loadStore(path)
     const entry = store[provider] as ProviderAccounts<SessionOf<K>> | undefined
     if (entry !== undefined) {
@@ -648,6 +679,20 @@ export async function saveAccountSession<K extends ProviderId>(
             session as unknown as CodexSession,
           ) ?? accountKeyOf('codex', session as unknown as CodexSession)
       }
+      if (provider === 'claude' && !Object.hasOwn(entry.accounts, account)) {
+        // A NEW entry whose e-mail already belongs to a stored account is
+        // written there: an import or browser sign-in of a subscription that
+        // was keyed by its token hash before it learned the label, which would
+        // otherwise sit beside its own account. A write to an existing key
+        // stays there, because a refresh that learns the e-mail must update its
+        // own entry — redirecting it would overwrite the account it was
+        // redirected to and leave this one holding a spent token.
+        account =
+          claudeEmailKey(
+            entry as unknown as ProviderAccounts<ClaudeSession>,
+            (session as unknown as ClaudeSession).emailAddress,
+          ) ?? account
+      }
     }
     ;(store as Record<string, unknown>)[provider] = {
       ...entry,
@@ -655,6 +700,7 @@ export async function saveAccountSession<K extends ProviderId>(
       accounts: { ...entry?.accounts, [account]: session },
     } satisfies ProviderAccounts<SessionOf<K>>
     await writeStore(store, path)
+    return account
   })
 }
 

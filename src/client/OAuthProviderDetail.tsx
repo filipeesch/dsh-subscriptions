@@ -307,7 +307,16 @@ export function OAuthProviderDetail(props: OAuthDetailProps) {
         )}
       </div>
       {!busy && accounts.length > 0 && (
-        <p style={styles.statusLine}>{t('addAccountHint')}</p>
+        // Claude is the one provider with two ways to add an account, so it
+        // needs the hint that names both; every other provider keeps the
+        // browser-only wording.
+        <p style={styles.statusLine}>
+          {t(
+            props.provider === 'claude'
+              ? 'addAccountHintClaude'
+              : 'addAccountHint',
+          )}
+        </p>
       )}
       {busy && deviceCode !== undefined && (
         <div style={styles.deviceCode}>

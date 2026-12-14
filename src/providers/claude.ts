@@ -274,8 +274,19 @@ interface ClaudeTokenResponse {
   scope?: string
 }
 
-/** Best-effort account profile; login must not fail when this does. */
-async function fetchClaudeProfile(
+/**
+ * Read the identity one access token belongs to: the e-mail the account label
+ * and the multi-account key use, and the plan Settings shows beside it.
+ *
+ * Best effort by contract: an unavailable endpoint answers `{}` rather than
+ * throwing, because only the token exchange owns login success. Callers that
+ * need identity to decide something must therefore treat `{}` as "not
+ * established" — `refreshClaudeSynced` does, and so does the Claude Code import.
+ *
+ * @param accessToken - the bearer to ask about.
+ * @returns the e-mail and plan, or `{}` when the endpoint did not answer.
+ */
+export async function fetchClaudeProfile(
   accessToken: string,
 ): Promise<Pick<ClaudeSession, 'emailAddress' | 'subscriptionType'>> {
   try {

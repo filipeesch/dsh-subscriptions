@@ -34,7 +34,12 @@ import {
   CLAUDE_SCOPE,
   CLAUDE_TOKEN_URL,
 } from '../src/providers/claude.js'
-import { accountKeyOf, authFilePath, listAccounts } from '../src/auth/store.js'
+import {
+  accountKeyOf,
+  authFilePath,
+  listAccounts,
+  saveAccountSession,
+} from '../src/auth/store.js'
 import type { ClaudeSession, StoredSession } from '../src/auth/store.js'
 
 // These callbacks use the real loopback handler, not a mocked provider or controller.
@@ -262,10 +267,19 @@ const VALID_BLOB = JSON.stringify({
   },
 })
 
+/** What the Claude profile endpoint reports for one token. */
+type ClaudeProfile = Pick<ClaudeSession, 'emailAddress' | 'subscriptionType'>
+
+/** A profile lookup that establishes no identity, the shipped failure answer. */
+const noProfile = async (): Promise<ClaudeProfile> => ({})
+
 /** A controller with no LLM/RPC wiring: enough to drive `login` and `status`. */
 function makeController(
   readClaudeCreds: () => ClaudeSession | undefined,
   flows = new OAuthFlowManager(),
+  readClaudeProfile: (
+    accessToken: string,
+  ) => Promise<ClaudeProfile> = noProfile,
 ) {
   return new SubscriptionsAuthController(
     flows,
@@ -274,6 +288,7 @@ function makeController(
     () => undefined,
     {},
     readClaudeCreds,
+    readClaudeProfile,
   )
 }
 
@@ -454,6 +469,7 @@ test('status reports the CLI version a route presents, only where one is wired',
       {},
       () => undefined,
       undefined,
+      undefined,
       {},
       { codex: async () => ({ version: '0.157.1', source: 'npm' }) },
     )
@@ -474,12 +490,16 @@ test(
       await withEnv('CLAUDE_CONFIG_DIR', dir, async () => {
         // No sixth argument: this is the wiring `apply()` ships. Without it the
         // plugin would never import a Claude Code session in production, and
-        // every other test here would still pass.
+        // every other test here would still pass. The profile lookup is the
+        // one seam injected, because the shipped one reaches the provider.
         const controller = new SubscriptionsAuthController(
           new OAuthFlowManager(),
           new DeviceFlowManager(),
           () => {},
           () => undefined,
+          {},
+          undefined,
+          noProfile,
         )
         const { authorizeUrl } = await controller.login('claude')
         assert.equal(
@@ -495,6 +515,234 @@ test(
     })
   },
 )
+
+// ---------------------------------------------------------------------------
+// The import carries the account's identity
+// ---------------------------------------------------------------------------
+
+/** The profile the e-mail-labelled account reports. */
+const IMPORTED_PROFILE: ClaudeProfile = {
+  emailAddress: 'me@example.test',
+  subscriptionType: 'max',
+}
+
+/** Claude Code's credentials for one account, without an e-mail, as the CLI holds them. */
+function cliSession(accessToken: string): ClaudeSession {
+  return {
+    accessToken,
+    refreshToken: `${accessToken}-rt`,
+    expiresAt: Date.now() + 3_600_000,
+    scopes: 'user:inference',
+  }
+}
+
+/** A stored session of an account that signed in through the browser. */
+function browserSession(email: string): ClaudeSession {
+  return {
+    ...cliSession(`${email}-at`),
+    emailAddress: email,
+    subscriptionType: 'max',
+  }
+}
+
+test('login(claude): an import stores the e-mail and plan the profile reports', async () => {
+  await inIsolatedHome(async () => {
+    const asked: string[] = []
+    const controller = makeController(
+      () => cliSession('cli-at'),
+      undefined,
+      async (accessToken) => {
+        asked.push(accessToken)
+        return IMPORTED_PROFILE
+      },
+    )
+    await controller.login('claude')
+    assert.deepEqual(
+      asked,
+      ['cli-at'],
+      'the profile is read for the imported token',
+    )
+    const [account] = await listAccounts('claude')
+    assert.ok(account !== undefined)
+    assert.equal(
+      account.key,
+      'me@example.test',
+      'the account is keyed by the identity the profile reported',
+    )
+    assert.equal(account.session.emailAddress, 'me@example.test')
+    assert.equal(account.session.subscriptionType, 'max')
+    assert.equal(account.session.keychainBound, true)
+  })
+})
+
+test('login(claude): importing the same account twice leaves one account', async () => {
+  await inIsolatedHome(async () => {
+    const controller = makeController(
+      () => cliSession('cli-at'),
+      undefined,
+      async () => IMPORTED_PROFILE,
+    )
+    await controller.login('claude')
+    await controller.login('claude')
+    assert.equal((await listAccounts('claude')).length, 1)
+    assert.equal((await controller.status('claude')).accounts.length, 1)
+  })
+})
+
+test('login(claude): an import of an account already signed in through the browser updates it', async () => {
+  await inIsolatedHome(async () => {
+    // The browser stored the account under its e-mail before the CLI was
+    // imported. The import must update that entry, not add a second one beside
+    // it — the two would fight over one subscription.
+    await saveAccountSession(
+      'claude',
+      'me@example.test',
+      browserSession('me@example.test'),
+    )
+    const controller = makeController(
+      () => cliSession('cli-at'),
+      undefined,
+      async () => IMPORTED_PROFILE,
+    )
+    await controller.login('claude')
+    const accounts = await listAccounts('claude')
+    assert.equal(accounts.length, 1)
+    assert.equal(accounts[0]?.key, 'me@example.test')
+    assert.equal(accounts[0]?.session.accessToken, 'cli-at')
+    assert.equal(accounts[0]?.session.keychainBound, true)
+  })
+})
+
+test('login(claude): an import updates a hash-keyed account that already learned its e-mail', async () => {
+  await inIsolatedHome(async () => {
+    // An account imported before identity was stored keeps its token-hash key
+    // while it learns the e-mail. A later import of the same subscription must
+    // land on that key, because independent model entries and pool allowlists
+    // are bound to it.
+    await saveAccountSession('claude', 'token-legacy', {
+      ...browserSession('me@example.test'),
+      accessToken: 'legacy-at',
+      refreshToken: 'legacy-rt',
+    })
+    const controller = makeController(
+      () => cliSession('cli-at'),
+      undefined,
+      async () => IMPORTED_PROFILE,
+    )
+    await controller.login('claude')
+    const accounts = await listAccounts('claude')
+    assert.equal(accounts.length, 1)
+    assert.equal(accounts[0]?.key, 'token-legacy')
+    assert.equal(accounts[0]?.session.accessToken, 'cli-at')
+  })
+})
+
+test('login(claude): importing a different account keeps both with their own sessions', async () => {
+  await inIsolatedHome(async () => {
+    await saveAccountSession(
+      'claude',
+      'company@example.test',
+      browserSession('company@example.test'),
+    )
+    const controller = makeController(
+      () => cliSession('cli-at'),
+      undefined,
+      async () => IMPORTED_PROFILE,
+    )
+    await controller.login('claude')
+    const accounts = await listAccounts('claude')
+    assert.equal(accounts.length, 2)
+    const stored = new Map(
+      accounts.map((account) => [account.key, account.session]),
+    )
+    assert.equal(
+      stored.get('company@example.test')?.accessToken,
+      'company@example.test-at',
+      'the existing account kept its session',
+    )
+    assert.equal(stored.get('me@example.test')?.accessToken, 'cli-at')
+  })
+})
+
+test('login(claude): the auth notification names the key the import was stored under', async () => {
+  await inIsolatedHome(async () => {
+    // The stored account keeps its token-hash key after it learned an e-mail, so
+    // an import of that subscription lands there. Announcing the e-mail key
+    // instead would clear the caches of a key nothing is stored under and leave
+    // the real account's catalog, pool health, and usage stale.
+    await saveAccountSession('claude', 'token-legacy', {
+      ...browserSession('me@example.test'),
+      accessToken: 'legacy-at',
+      refreshToken: 'legacy-rt',
+    })
+    const notified: (string | undefined)[] = []
+    const controller = new SubscriptionsAuthController(
+      new OAuthFlowManager(),
+      new DeviceFlowManager(),
+      (_provider, account) => {
+        notified.push(account)
+      },
+      () => undefined,
+      {},
+      () => cliSession('cli-at'),
+      async () => IMPORTED_PROFILE,
+    )
+    await controller.login('claude')
+    const accounts = await listAccounts('claude')
+    assert.equal(accounts.length, 1)
+    assert.equal(accounts[0]?.key, 'token-legacy')
+    assert.deepEqual(
+      notified,
+      ['token-legacy'],
+      'the notification names the key the session was written to',
+    )
+  })
+})
+
+test('login(claude): a throwing profile lookup still imports under the token hash', async () => {
+  await inIsolatedHome(async () => {
+    // The shipped lookup answers {} instead of throwing; the import must not
+    // depend on that, because an injected reader may fail outright.
+    const controller = makeController(
+      () => cliSession('cli-at'),
+      undefined,
+      async () => {
+        throw new Error('profile endpoint unavailable')
+      },
+    )
+    await controller.login('claude')
+    const [account] = await listAccounts('claude')
+    assert.ok(account !== undefined)
+    assert.match(account.key, /^token-[0-9a-f]{16}$/)
+    assert.equal(account.session.accessToken, 'cli-at')
+  })
+})
+
+test('login(claude): a failed profile lookup still imports under the token hash', async () => {
+  await inIsolatedHome(async () => {
+    const controller = makeController(
+      () => cliSession('cli-at'),
+      undefined,
+      noProfile,
+    )
+    await controller.login('claude')
+    const [account] = await listAccounts('claude')
+    assert.ok(account !== undefined)
+    assert.match(
+      account.key,
+      /^token-[0-9a-f]{16}$/,
+      'without an identity the account stays keyed by its token hash',
+    )
+    assert.equal(account.session.emailAddress, undefined)
+    assert.equal(account.session.accessToken, 'cli-at')
+    await controller.login('claude')
+    assert.equal(
+      (await listAccounts('claude')).length,
+      1,
+      're-importing the same credentials lands on the same key',
+    )
+  })
+})
 
 test('login(claude): credentials absent → OAuth fallback with Claude Code parameters', async () => {
   await inIsolatedHome(async () => {

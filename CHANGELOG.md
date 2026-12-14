@@ -1,3 +1,18 @@
+## v0.8.1 — 2026-12-14
+
+- **Two Claude subscriptions share one machine without swapping tokens.** A
+  keychain-bound account takes credentials from Claude Code's store only when
+  the profile endpoint attributes them to the same e-mail, so importing the CLI
+  while it is logged in as the company account no longer replaces the personal
+  entry with the company's tokens. The stored account refreshes with its own
+  refresh token instead, and an expired CLI token is refreshed once and written
+  back so the CLI keeps working. Importing from Claude Code now reads the
+  account profile and stores the e-mail and plan, updating an account already
+  stored under another key rather than adding a duplicate, and a bound account
+  without an e-mail learns it on its next refresh. A refreshed account stays
+  bound to Claude Code's store, so the sync continues past the first refresh.
+  The Claude row's add-account hint states both ways to add a second account.
+
 ## v0.8.0 — 2026-11-27
 
 - **Settings shows only the providers you configured.** The Subscriptions page
