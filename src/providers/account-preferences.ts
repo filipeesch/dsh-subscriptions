@@ -22,6 +22,7 @@ import {
 } from './common.js'
 import type { PoolAdapter } from './pool.js'
 import { streamAccountWithReplay } from './replay.js'
+import { subscriptionError } from '../llm-error.js'
 
 /** Reserved namespace, recognized even when malformed or no longer enabled. */
 import {
@@ -496,17 +497,21 @@ export class AccountGroupsAdapter extends LlmAdapter {
     const key = failureAccountOf(error) ?? accountKey
     const alias = this.preference(key)?.alias
     const name = alias || (key === accountKey ? label : key)
-    const rewritten = new LlmError(claudeExtraUsageMessage(name), error.code, {
-      ...(error.failure.status === undefined
-        ? {}
-        : { status: error.failure.status }),
-      ...(error.failure.providerRetryAfterMs === undefined
-        ? {}
-        : { providerRetryAfterMs: error.failure.providerRetryAfterMs }),
-      ...(error.failure.requestId === undefined
-        ? {}
-        : { requestId: error.failure.requestId }),
-    })
+    const rewritten = subscriptionError(
+      claudeExtraUsageMessage(name),
+      error.code,
+      {
+        ...(error.failure.status === undefined
+          ? {}
+          : { status: error.failure.status }),
+        ...(error.failure.providerRetryAfterMs === undefined
+          ? {}
+          : { providerRetryAfterMs: error.failure.providerRetryAfterMs }),
+        ...(error.failure.requestId === undefined
+          ? {}
+          : { requestId: error.failure.requestId }),
+      },
+    )
     attachFailureAccount(rewritten, key)
     return rewritten
   }

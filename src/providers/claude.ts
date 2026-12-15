@@ -72,6 +72,7 @@ import type {
   UsageWindow,
 } from './common.js'
 import { hostFetch } from '../http.js'
+import { subscriptionError } from '../llm-error.js'
 import { compareVersions } from './npm-cli-version.js'
 import type { CliVersion } from './npm-cli-version.js'
 import {
@@ -1657,17 +1658,21 @@ export class ClaudeAdapter extends LlmAdapter {
       const key = account ?? (await this.options.tokens.defaultAccount())
       if (key === undefined) throw failure
       const label = (await this.options.tokens.peek(key))?.emailAddress ?? key
-      const named = new LlmError(claudeExtraUsageMessage(label), failure.code, {
-        ...(failure.failure.status === undefined
-          ? {}
-          : { status: failure.failure.status }),
-        ...(failure.failure.providerRetryAfterMs === undefined
-          ? {}
-          : { providerRetryAfterMs: failure.failure.providerRetryAfterMs }),
-        ...(failure.failure.requestId === undefined
-          ? {}
-          : { requestId: failure.failure.requestId }),
-      })
+      const named = subscriptionError(
+        claudeExtraUsageMessage(label),
+        failure.code,
+        {
+          ...(failure.failure.status === undefined
+            ? {}
+            : { status: failure.failure.status }),
+          ...(failure.failure.providerRetryAfterMs === undefined
+            ? {}
+            : { providerRetryAfterMs: failure.failure.providerRetryAfterMs }),
+          ...(failure.failure.requestId === undefined
+            ? {}
+            : { requestId: failure.failure.requestId }),
+        },
+      )
       attachFailureAccount(named, key)
       throw named
     } finally {
