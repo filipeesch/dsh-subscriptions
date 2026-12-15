@@ -19,6 +19,19 @@ import { OAuthFlowManager, type OAuthAttempt } from '../src/auth/oauth-flow.js'
 import type { ClaudeSession } from '../src/auth/store.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import {
+  AccountGroupsAdapter,
+  accountRouteId,
+} from '../src/providers/account-preferences.js'
+import {
+  CLAUDE_EXTRA_USAGE_REQUIRED,
+  pickerCatalogSignature,
+} from '../src/providers/common.js'
+import type { CatalogPersistence, FetchFn } from '../src/providers/common.js'
+import { CatalogRefresher } from '../src/providers/catalog-refresher.js'
+import { ProviderSettingsStore } from '../src/provider-settings.js'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
   CLAUDE_API_URL,
   CLAUDE_AUTHORIZE_URL,
   CLAUDE_CLI_FALLBACK_VERSION,
@@ -299,4 +312,398 @@ test('claude: the enterprise budget shape reads through the virtual provider', a
   assert.equal(reading.windows?.[0]?.usedAmount, 60021)
   assert.equal(reading.windows?.[0]?.currency, 'USD')
   assert.equal(reading.planWindowsAbsent, true)
+})
+
+function claudeTokensFor(session: ClaudeSession, key = 'acct') {
+  return new AccountTokenManager<ClaudeSession>({
+    provider: 'claude',
+    displayName: 'Test Claude',
+    makeOptions: () => ({
+      preemptMs: 0,
+      refresh: async () => session,
+      isPermanent: () => false,
+    }),
+    io: {
+      list: async () => [{ key, session }],
+      get: async () => session,
+      save: async () => undefined,
+      remove: async () => undefined,
+    },
+  })
+}
+
+test('claude: extra-usage rejection names the account and hides provider text', async (t) => {
+  const { session } = await virtualLogin(t)
+  const previous = globalThis.fetch
+  const body = JSON.stringify({
+    type: 'error',
+    error: {
+      type: 'invalid_request_error',
+      message:
+        'Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going. SHORT_SECRET!',
+    },
+  })
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response(body, {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch
+  try {
+    const adapter = new ClaudeAdapter({
+      models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+      tokens: claudeTokensFor(session),
+      discovery: false,
+      streamIdleTimeoutMs: 5000,
+    })
+    const settings = new ProviderSettingsStore(
+      `${process.env.DSH_HOME ?? '/tmp'}/extra-usage-settings.json`,
+    )
+    const route = new AccountGroupsAdapter({
+      provider: 'claude',
+      adapter,
+      settings,
+      accounts: async () => [{ key: 'acct', label: 'acct@example.com' }],
+      defaultAccount: async () => 'acct',
+      pool: () => undefined,
+    })
+    await settings.set('claude', { accounts: { acct: { alias: 'Work' } } })
+    await route.refreshRoutes()
+    await assert.rejects(
+      (async () => {
+        for await (const _ of route.stream({
+          provider: 'claude',
+          model: 'claude-opus-4-6',
+          messages: [],
+        })) {
+          /* collect */
+        }
+      })(),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        const failure = error as Error & {
+          code?: string
+          cause?: unknown
+          failure?: { status?: number }
+        }
+        assert.equal(failure.code, CLAUDE_EXTRA_USAGE_REQUIRED)
+        assert.equal(failure.failure?.status, 400)
+        assert.match(error.message, /Work/)
+        assert.match(error.message, /claude\.ai\/settings\/usage/)
+        assert.doesNotMatch(error.message, /SHORT_SECRET|Third-party/)
+        assert.equal(error.cause, undefined)
+        return true
+      },
+    )
+    assert.equal(calls, 1, 'the rejected request is not retried')
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('claude: a stale snapshot proceeds without waiting for discovery', async () => {
+  const store: CatalogPersistence = {
+    load: () =>
+      Promise.resolve({
+        at: 1,
+        models: [{ id: 'claude-stale', name: 'Claude Stale' }],
+      }),
+    save: () => Promise.resolve(),
+    clear: () => Promise.resolve(),
+  }
+  const held = new Promise<Response>(() => undefined)
+  let listingCalls = 0
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-opus-4-5', name: 'Claude Opus 4.5' }],
+    tokens: claudeTokensFor({
+      accessToken: 'at',
+      refreshToken: 'rt',
+      expiresAt: Date.now() + 3_600_000,
+      scopes: 'scope',
+    }),
+    discovery: true,
+    streamIdleTimeoutMs: 1000,
+    catalogStore: store,
+    serveCliVersion: () => CLAUDE_CLI_FALLBACK_VERSION,
+    fetchFn: () => {
+      listingCalls += 1
+      return held
+    },
+  })
+  const started = Date.now()
+  const listed = await adapter.listOwnModels('claude', 'acct')
+  assert.deepEqual(
+    listed.map((model) => model.id),
+    ['claude-stale'],
+  )
+  assert.equal(listingCalls, 0, 'the listing started no discovery read')
+  const resolved = await adapter.resolveModel('claude', 'claude-stale')
+  assert.equal(resolved.id, 'claude-stale')
+  assert.ok(Date.now() - started < 500, 'neither read waited on the provider')
+})
+
+test('claude: a late refresh after sign-out never republishes the catalog', async () => {
+  const snapshots: unknown[] = []
+  const store: CatalogPersistence = {
+    load: () =>
+      Promise.resolve({
+        at: 1,
+        models: [{ id: 'claude-old', name: 'Claude Old' }],
+      }),
+    save: (snapshot) => {
+      snapshots.push(snapshot)
+      return Promise.resolve()
+    },
+    clear: () => Promise.resolve(),
+  }
+  let finish: (response: Response) => void = () => undefined
+  const late = new Promise<Response>((resolve) => {
+    finish = resolve
+  })
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-opus-4-5', name: 'Claude Opus 4.5' }],
+    tokens: claudeTokensFor({
+      accessToken: 'at',
+      refreshToken: 'rt',
+      expiresAt: Date.now() + 3_600_000,
+      scopes: 'scope',
+    }),
+    discovery: true,
+    streamIdleTimeoutMs: 1000,
+    catalogStore: store,
+    serveCliVersion: () => CLAUDE_CLI_FALLBACK_VERSION,
+    fetchFn: () => late,
+  })
+  assert.equal(
+    await adapter.confirmsOwnModel('claude', 'acct', 'claude-old'),
+    true,
+  )
+  adapter.clearAccountCatalog('acct', { remove: true })
+  finish(
+    Response.json({
+      data: [{ id: 'claude-old', display_name: 'Claude Old' }],
+    }),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual(snapshots, [], 'the late reply wrote nothing')
+  assert.equal(
+    await adapter.confirmsOwnModel('claude', 'acct', 'claude-old'),
+    false,
+    'the signed-out catalog did not come back',
+  )
+})
+
+test('claude: two accounts list both stored groups offline and refresh in the background', async () => {
+  const sessions = new Map<string, ClaudeSession>([
+    [
+      'first',
+      {
+        accessToken: 'at-first',
+        refreshToken: 'rt-first',
+        expiresAt: Date.now() + 3_600_000,
+        scopes: 'scope',
+        emailAddress: 'first@example.invalid',
+      },
+    ],
+    [
+      'second',
+      {
+        accessToken: 'at-second',
+        refreshToken: 'rt-second',
+        expiresAt: Date.now() + 3_600_000,
+        scopes: 'scope',
+        emailAddress: 'second@example.invalid',
+      },
+    ],
+  ])
+  const tokens = new AccountTokenManager<ClaudeSession>({
+    provider: 'claude',
+    displayName: 'Test Claude',
+    makeOptions: () => ({
+      preemptMs: 0,
+      refresh: async (value) => value,
+      isPermanent: () => false,
+    }),
+    io: {
+      list: async () =>
+        [...sessions].map(([key, session]) => ({ key, session })),
+      get: async (key) =>
+        key === undefined ? sessions.get('first') : sessions.get(key),
+      save: async () => undefined,
+      remove: async () => undefined,
+    },
+  })
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(tmpdir(), 'claude-two-account-'))
+  const settings = new ProviderSettingsStore(join(dir, 'settings.json'))
+  const defaultStore: CatalogPersistence = {
+    load: () =>
+      Promise.resolve({
+        at: Date.now(),
+        models: [{ id: 'claude-default-old', name: 'Default Old' }],
+      }),
+    save: async () => {},
+    clear: async () => {},
+  }
+  const secondStore: CatalogPersistence = {
+    load: () =>
+      Promise.resolve({
+        at: Date.now(),
+        models: [{ id: 'claude-second-old', name: 'Second Old' }],
+      }),
+    save: async () => {},
+    clear: async () => {},
+  }
+  let online = false
+  const fetchFn = ((_input: unknown, init?: RequestInit) => {
+    if (!online) return Promise.reject(new Error('offline'))
+    const token = String(
+      (init?.headers as Record<string, string> | undefined)?.authorization ??
+        '',
+    ).replace(/^Bearer /, '')
+    const id =
+      token === 'at-second' ? 'claude-second-new' : 'claude-default-new'
+    return Promise.resolve(Response.json({ data: [{ id, display_name: id }] }))
+  }) as FetchFn
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-builtin', name: 'Claude Builtin' }],
+    streamIdleTimeoutMs: 1000,
+    tokens,
+    discovery: true,
+    catalogStore: defaultStore,
+    accountCatalogStore: (account) =>
+      account === 'second' ? secondStore : defaultStore,
+    resolveCliVersion: async () => '2.1.1',
+    serveCliVersion: () => '2.1.1',
+    fetchFn,
+  })
+  const route = new AccountGroupsAdapter({
+    provider: 'claude',
+    adapter,
+    settings,
+    accounts: async () => [
+      { key: 'first', label: 'first@example.invalid' },
+      { key: 'second', label: 'second@example.invalid' },
+    ],
+    defaultAccount: async () => 'first',
+    pool: () => undefined,
+  })
+  const secondRoute = accountRouteId('claude', 'second')
+  assert.deepEqual(await route.refreshRoutes(), ['claude', secondRoute])
+  try {
+    assert.deepEqual(
+      (await route.listModels('claude')).map((model) => model.id),
+      ['claude-default-old'],
+    )
+    assert.deepEqual(
+      (await route.listModels(secondRoute)).map((model) => model.id),
+      ['claude-second-old'],
+      'the restarted account lists its stored catalog with the network blocked',
+    )
+    const refresher = new CatalogRefresher({ random: () => 0.5 })
+    refresher.addSource('claude', {
+      targets: async () => {
+        const entries = await tokens.list()
+        return entries.map(({ key }) => ({
+          provider: 'claude',
+          account: key,
+          hasCatalog: async () =>
+            (await adapter.lastKnownOwnModels('claude', key)) !== undefined,
+          refresh: async () => {
+            await adapter.refreshOwnModels('claude', key)
+          },
+          pickerSignature: async () =>
+            pickerCatalogSignature(
+              await adapter.lastKnownOwnModels('claude', key),
+            ),
+          onCatalogChanged: () => {
+            void route.refreshRoutes()
+          },
+        }))
+      },
+    })
+    await refresher.start()
+    online = true
+    await refresher.refresh('claude', 'first')
+    await refresher.refresh('claude', 'second')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.deepEqual(
+      (await route.listModels('claude')).map((model) => model.id),
+      ['claude-default-new'],
+    )
+    assert.deepEqual(
+      (await route.listModels(secondRoute)).map((model) => model.id),
+      ['claude-second-new'],
+      'the returning network refreshes both stored catalogs in the background',
+    )
+    refresher.dispose()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('claude: a refresh superseded without removal does not store its stale result', async () => {
+  const saves: unknown[] = []
+  const store: CatalogPersistence = {
+    load: () =>
+      Promise.resolve({
+        at: 1,
+        models: [{ id: 'claude-old', name: 'Claude Old' }],
+      }),
+    save: (snapshot) => {
+      saves.push(snapshot)
+      return Promise.resolve()
+    },
+    clear: () => Promise.resolve(),
+  }
+  let started: () => void = () => undefined
+  const began = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  let finish: (response: Response) => void = () => undefined
+  const late = new Promise<Response>((resolve) => {
+    finish = resolve
+  })
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-opus-4-5', name: 'Claude Opus 4.5' }],
+    streamIdleTimeoutMs: 1000,
+    tokens: claudeTokensFor({
+      accessToken: 'at',
+      refreshToken: 'rt',
+      expiresAt: Date.now() + 3_600_000,
+      scopes: 'scope',
+    }),
+    discovery: true,
+    catalogStore: store,
+    serveCliVersion: () => CLAUDE_CLI_FALLBACK_VERSION,
+    fetchFn: () => {
+      started()
+      return late
+    },
+  })
+  // Seed the known snapshot before the refresh starts.
+  assert.deepEqual(
+    (await adapter.listOwnModels('claude', 'acct')).map((model) => model.id),
+    ['claude-old'],
+  )
+  const refreshing = adapter.refreshOwnModels('claude', 'acct')
+  await began
+  // A credential change without removal supersedes the in-flight read but
+  // keeps the previous snapshot serving.
+  adapter.clearAccountCatalog('acct')
+  finish(
+    Response.json({
+      data: [{ id: 'claude-stale', display_name: 'Claude Stale' }],
+    }),
+  )
+  await refreshing
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual(saves, [], 'the superseded reply stored nothing')
+  assert.deepEqual(
+    (await adapter.listOwnModels('claude', 'acct')).map((model) => model.id),
+    ['claude-old'],
+    'the previous snapshot stays in use after the supersede',
+  )
 })

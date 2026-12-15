@@ -40,6 +40,9 @@ import {
 } from '../translate/anthropic.js'
 import type { PromptCacheTtl } from '../translate/anthropic.js'
 import {
+  attachFailureAccount,
+  CLAUDE_EXTRA_USAGE_REQUIRED,
+  claudeExtraUsageMessage,
   httpLlmError,
   idleWatchdog,
   mapFetchFailure,
@@ -49,6 +52,7 @@ import {
   discoverAcrossAccounts,
   discoverOrRetryAuth,
   isDiscoveryAborted,
+  isDiscoveryAuthFailure,
   isMissingOrInvalidCredential,
   parseProviderJson,
   oauthEndpointError,
@@ -1063,6 +1067,8 @@ export interface ClaudeAdapterOptions {
   resolveAttachments?: () => AttachmentStore | undefined
   /** Durable catalog store seeding capability metadata across restarts. */
   catalogStore?: CatalogPersistence
+  /** Durable per-account catalog store for non-default accounts. */
+  accountCatalogStore?: (account: string) => CatalogPersistence
   /** Per-account catalog bound for request-time reads (defaults to {@link DISCOVERY_TIMEOUT_MS}). */
   discoveryTimeoutMs?: number
   /**
@@ -1287,16 +1293,34 @@ export class ClaudeAdapter extends LlmAdapter {
     return models?.some((entry) => entry.id === model) ?? false
   }
 
-  /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
+  /**
+   * Invalidate cached catalogs after a credential change, login, settings
+   * change, or reload. By default the last known snapshot keeps serving until
+   * the background refresh replaces it; `remove` drops the snapshot and
+   * stored entry for sign-out. Both paths keep the epoch and fence guards so
+   * a read started before the change cannot publish.
+   */
+  clearAccountCatalog(account?: string, options?: { remove?: boolean }): void {
+    const remove = options?.remove === true
     if (account === undefined) {
-      this.accountCatalogs.clear()
+      if (remove) {
+        for (const cache of this.accountCatalogs.values()) cache.invalidate()
+        this.accountCatalogs.clear()
+      } else {
+        for (const cache of this.accountCatalogs.values()) cache.supersede()
+      }
       this.catalogGeneration += 1
       // Unopened secondary caches must not seed from snapshots this reset
       // cleared (the store write may still be in flight).
       this.fence.fenceAll()
     } else {
-      this.accountCatalogs.delete(account)
+      const cache = this.accountCatalogs.get(account)
+      if (remove) {
+        cache?.invalidate()
+        this.accountCatalogs.delete(account)
+      } else {
+        cache?.supersede()
+      }
       this.accountGenerations.set(account, this.epochOf(account) + 1)
       this.fence.fence(account)
     }
@@ -1306,11 +1330,62 @@ export class ClaudeAdapter extends LlmAdapter {
       this.catalogOwner === undefined
     ) {
       this.catalogOwner = undefined
-      this.catalog.invalidate()
+      if (remove) this.catalog.invalidate()
+      else this.catalog.supersede()
     }
   }
 
-  /** Persisted cache for the default account; a throwaway cache for any other. */
+  /** The last catalog this account listed, without any network. */
+  async lastKnownOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[] | undefined> {
+    if (
+      !this.options.discovery ||
+      !(await this.options.tokens.hasSession(account))
+    )
+      return undefined
+    const catalog = await this.catalogFor(account)
+    await catalog.ready()
+    const known = catalog.lastKnown()
+    return known === undefined ? undefined : this.listed(provider, known)
+  }
+
+  /** Built-in rows for an account whose catalog has not been discovered. */
+  builtInOwnModels(provider: string): readonly LlmModelInfo[] {
+    return this.staticModels(provider)
+  }
+
+  /**
+   * Force one background catalog read for the account, using the same auth
+   * retry and epoch guards as a listing. A rejected credential resolves as no
+   * models; a transient failure rejects so the refresher backs off.
+   */
+  async refreshOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[]> {
+    if (!(await this.options.tokens.hasSession(account))) return []
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
+    try {
+      const models = await catalog.force(
+        this.refreshCatalog(account, catalog, epoch),
+      )
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
+      return this.listed(provider, models)
+    } catch (error: unknown) {
+      if (isMissingOrInvalidCredential(error) || isDiscoveryAuthFailure(error))
+        return []
+      this.options.onWarn?.(
+        `claude model discovery failed; keeping the last known catalog (${errorChain(error)})`,
+      )
+      throw error
+    }
+  }
+
+  /** Persisted cache for the default account; its own persisted cache for any other. */
   private async catalogFor(account?: string): Promise<ModelCatalogCache> {
     const defaultKey = await this.options.tokens.defaultAccount()
     const key = account ?? defaultKey
@@ -1323,7 +1398,11 @@ export class ClaudeAdapter extends LlmAdapter {
     }
     let cache = this.accountCatalogs.get(key)
     if (cache === undefined) {
-      cache = new ModelCatalogCache()
+      cache = new ModelCatalogCache(
+        this.options.accountCatalogStore?.(key),
+        undefined,
+        { seedFromDisk: this.fence.seeds(key) },
+      )
       this.accountCatalogs.set(key, cache)
     }
     return cache
@@ -1568,7 +1647,29 @@ export class ClaudeAdapter extends LlmAdapter {
         watchdog.pulse()
       })
     } catch (error: unknown) {
-      throw mapFetchFailure('claude API', error, watchdog, options.signal)
+      const failure = mapFetchFailure(
+        'claude API',
+        error,
+        watchdog,
+        options.signal,
+      )
+      if (failure.code !== CLAUDE_EXTRA_USAGE_REQUIRED) throw failure
+      const key = account ?? (await this.options.tokens.defaultAccount())
+      if (key === undefined) throw failure
+      const label = (await this.options.tokens.peek(key))?.emailAddress ?? key
+      const named = new LlmError(claudeExtraUsageMessage(label), failure.code, {
+        ...(failure.failure.status === undefined
+          ? {}
+          : { status: failure.failure.status }),
+        ...(failure.failure.providerRetryAfterMs === undefined
+          ? {}
+          : { providerRetryAfterMs: failure.failure.providerRetryAfterMs }),
+        ...(failure.failure.requestId === undefined
+          ? {}
+          : { requestId: failure.failure.requestId }),
+      })
+      attachFailureAccount(named, key)
+      throw named
     } finally {
       watchdog.stop()
     }

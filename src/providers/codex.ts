@@ -1023,20 +1023,33 @@ export class CodexAdapter extends LlmAdapter {
     )
   }
 
-  /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
-    // invalidate() also drops the persisted snapshot, so a logged-out account
-    // cannot resurface its models from disk.
+  /**
+   * Invalidate cached catalogs after a credential change, login, settings
+   * change, or reload. By default the last known snapshot keeps serving until
+   * the background refresh replaces it; `remove` drops the snapshot and
+   * stored entry for sign-out. Both paths keep the epoch and fence guards.
+   */
+  clearAccountCatalog(account?: string, options?: { remove?: boolean }): void {
+    const remove = options?.remove === true
     if (account === undefined) {
-      for (const cache of this.accountCatalogs.values()) cache.invalidate()
-      this.accountCatalogs.clear()
+      if (remove) {
+        for (const cache of this.accountCatalogs.values()) cache.invalidate()
+        this.accountCatalogs.clear()
+      } else {
+        for (const cache of this.accountCatalogs.values()) cache.supersede()
+      }
       this.catalogGeneration += 1
       // Unopened secondary caches must not seed from snapshots this reset
       // cleared (the store write may still be in flight).
       this.fence.fenceAll()
     } else {
-      this.accountCatalogs.get(account)?.invalidate()
-      this.accountCatalogs.delete(account)
+      const cache = this.accountCatalogs.get(account)
+      if (remove) {
+        cache?.invalidate()
+        this.accountCatalogs.delete(account)
+      } else {
+        cache?.supersede()
+      }
       this.accountGenerations.set(account, this.epochOf(account) + 1)
       // A held clear must not reseed the next cache this account opens.
       this.fence.fence(account)
@@ -1047,7 +1060,8 @@ export class CodexAdapter extends LlmAdapter {
       this.catalogOwner === undefined
     ) {
       this.catalogOwner = undefined
-      this.catalog.invalidate()
+      if (remove) this.catalog.invalidate()
+      else this.catalog.supersede()
     }
   }
 
@@ -1108,8 +1122,53 @@ export class CodexAdapter extends LlmAdapter {
       !(await this.options.tokens.hasSession(account))
     )
       return undefined
-    const known = (await this.catalogFor(account)).lastKnown()
+    const catalog = await this.catalogFor(account)
+    await catalog.ready()
+    const known = catalog.lastKnown()
     return known === undefined ? undefined : this.listed(provider, known)
+  }
+
+  /** Built-in rows for an account whose catalog has not been discovered. */
+  builtInOwnModels(provider: string): readonly LlmModelInfo[] {
+    return this.staticModels(provider)
+  }
+
+  /**
+   * Force one background catalog read for the account, using the same auth
+   * retry and epoch guards as a listing. A rejected credential resolves as no
+   * models; a transient failure rejects so the refresher backs off.
+   */
+  async refreshOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[]> {
+    if (!(await this.options.tokens.hasSession(account))) return []
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
+    try {
+      const models = await catalog.force(
+        this.refreshCatalog(account, catalog, epoch),
+      )
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
+      return this.listed(provider, models)
+    } catch (error: unknown) {
+      if (isMissingOrInvalidCredential(error)) return []
+      if (isDiscoveryAuthFailure(error)) {
+        const who =
+          (await this.options.tokens.peek(account))?.emailAddress ??
+          account ??
+          'default account'
+        this.options.onWarn?.(
+          `codex rejected the login of ${who}; hiding its models until it logs in again (${errorChain(error)})`,
+        )
+        return []
+      }
+      this.options.onWarn?.(
+        `codex model discovery failed; using the last discovered catalog (${errorChain(error)})`,
+      )
+      throw error
+    }
   }
 
   /**

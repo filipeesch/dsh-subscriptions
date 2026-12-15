@@ -251,6 +251,7 @@ export function buildClaudeProvider(deps: ProviderBuildDeps): BuiltProvider {
     onWarn: deps.onWarn,
     resolveAttachments: deps.resolveAttachments,
     catalogStore: catalogStore('claude'),
+    accountCatalogStore: (account) => accountCatalogStore('claude', account),
     defaultEffortOf: (model: string) => defaultEffortOf('claude', model),
     contextWindowOf: (model) => deps.preferences.contextWindow(model, 'claude'),
     resolveCliVersion: () => deps.claudeVersion.resolve(),
@@ -294,6 +295,7 @@ export function buildGrokProvider(deps: ProviderBuildDeps): BuiltProvider {
     // Durable catalog: capability metadata (reasoning efforts) survives
     // restarts, so a resumed session's selected effort keeps resolving.
     catalogStore: catalogStore('grok'),
+    accountCatalogStore: (account) => accountCatalogStore('grok', account),
     defaultEffortOf: (model: string) => defaultEffortOf('grok', model),
     pool: deps.pool,
   })
@@ -326,6 +328,7 @@ export function buildCopilotProvider(deps: ProviderBuildDeps): BuiltProvider {
     // Durable catalog: capability metadata (per-model vision support,
     // context windows) survives restarts and network failures.
     catalogStore: catalogStore('copilot'),
+    accountCatalogStore: (account) => accountCatalogStore('copilot', account),
     defaultEffortOf: (model: string) => defaultEffortOf('copilot', model),
     pool: deps.pool,
   })
@@ -374,6 +377,8 @@ export function buildAntigravityProvider(
     onWarn: deps.onWarn,
     resolveAttachments: deps.resolveAttachments,
     catalogStore: catalogStore('antigravity'),
+    accountCatalogStore: (account) =>
+      accountCatalogStore('antigravity', account),
     defaultEffortOf: (model) => defaultEffortOf('antigravity', model),
     pool: deps.pool,
   })

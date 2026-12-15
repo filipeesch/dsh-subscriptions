@@ -42,6 +42,21 @@ const authFile = join(
 // Imports after the env override so the store path resolves under the temp home.
 const plugin = await import('../src/index.js')
 
+// Background catalog refreshes start a read when an account or key exists.
+// Keep those reads off the network in this hermetic suite; tests that need a
+// response replace globalThis.fetch themselves (loopback stays reachable for
+// the local Ollama fixture servers).
+const realFetch = globalThis.fetch
+globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input)
+  if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(url))
+    return realFetch(input, init)
+  return Promise.reject(new Error('offline test fetch'))
+}) as typeof fetch
+after(() => {
+  globalThis.fetch = realFetch
+})
+
 interface FakeStore {
   readImage(
     ref: unknown,

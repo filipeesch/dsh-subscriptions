@@ -522,7 +522,7 @@ test('an invalidated catalog cannot confirm a later request, but a fresh discove
     await adapter.confirmsOwnModel?.('claude', 'acct', CLAUDE_MODEL),
     true,
   )
-  adapter.clearAccountCatalog()
+  adapter.clearAccountCatalog('acct', { remove: true })
   assert.equal(
     await adapter.confirmsOwnModel?.('claude', 'acct', CLAUDE_MODEL),
     false,
@@ -859,7 +859,7 @@ test('a late refresh completion cannot republish an invalidated catalog', async 
     true,
   )
   // The account logs out while the refresh is in flight.
-  adapter.clearAccountCatalog('acct')
+  adapter.clearAccountCatalog('acct', { remove: true })
   late.settle(
     Response.json({ models: [{ slug: CODEX_MODEL, display_name: 'GPT-5.5' }] }),
   )
@@ -1040,11 +1040,7 @@ test('a listing that began before an invalidation cannot reopen the fence', asyn
     discovery: true,
     catalogStore: memoryCatalog(),
     accountCatalogStore: () => ({
-      load: () =>
-        Promise.resolve({
-          at: 1,
-          models: [{ id: 'old-model', name: 'Old' }],
-        }),
+      load: () => Promise.resolve(undefined),
       save: () => Promise.resolve(),
       clear: () => clearHeld.promise,
     }),
@@ -1052,8 +1048,8 @@ test('a listing that began before an invalidation cannot reopen the fence', asyn
   })
   const listing = adapter.listOwnModels('codex', 'second')
   await waitUntil(() => calls === 1)
-  // Invalidate while the explicit listing is in flight; the disk clear hangs.
-  adapter.clearAccountCatalog('second')
+  // Sign out while the explicit listing is in flight; the disk clear hangs.
+  adapter.clearAccountCatalog('second', { remove: true })
   heldListing.settle(
     Response.json({ models: [{ slug: 'old-model', display_name: 'Old' }] }),
   )

@@ -81,6 +81,8 @@ import {
 import type { ProviderUsage } from '../providers/common.js'
 import { AccountTokenManager } from '../providers/accounts.js'
 import type { AccountAwareAdapter } from '../providers/accounts.js'
+import type { CatalogRefresher } from '../providers/catalog-refresher.js'
+import { catalogStore } from '../providers/catalog-store.js'
 import type { PoolHealthRegistry } from '../providers/pool-health.js'
 import type { PoolUsageTracker } from '../providers/pool-usage.js'
 import type { ModelSpeeds } from '../model-speeds.js'
@@ -170,7 +172,18 @@ export interface RpcDeps {
   poolUsage: PoolUsageTracker | undefined
   flows: OAuthFlowManager
   deviceFlows: DeviceFlowManager
-  authChanged: (provider: ProviderId, account?: string) => void
+  authChanged: (
+    provider: ProviderId,
+    account?: string,
+    removed?: boolean,
+  ) => void
+  /** Background catalog refresher, for targeted refreshes and the key routes. */
+  catalogRefresher?: CatalogRefresher
+  /**
+   * Invalidate the affected provider's catalog in place and ask for an
+   * immediate background read. Defaults to clearing the adapter only.
+   */
+  refreshProviderCatalog?: (provider: ProviderId) => void
   accountOf: (
     provider: ProviderId,
     session: StoredSession,
@@ -233,6 +246,8 @@ export function assembleRpc(deps: RpcDeps): void {
     flows,
     deviceFlows,
     authChanged,
+    catalogRefresher,
+    refreshProviderCatalog: refreshProviderCatalogOption,
     accountOf,
     SubscriptionsAuthController,
     cursorSettings,
@@ -261,6 +276,11 @@ export function assembleRpc(deps: RpcDeps): void {
     ollamaModelsOverridden,
     ollamaCatalog,
   } = deps
+  const refreshProviderCatalog: (provider: ProviderId) => void =
+    refreshProviderCatalogOption ??
+    ((provider) => {
+      adapters.get(provider)?.clearAccountCatalog()
+    })
   const speed: SpeedController = {
     async speed(sessionId, model) {
       const fastModels = (await codexAdapter?.fastCapableModels()) ?? []
@@ -318,8 +338,9 @@ export function assembleRpc(deps: RpcDeps): void {
         codexVersion.invalidate()
         claudeVersion.invalidate()
         // This is not an auth transition: retain health, usage and Copilot
-        // reasoning replay, but bypass every account's discovery cache.
-        for (const adapter of adapters.values()) adapter.clearAccountCatalog()
+        // reasoning replay, but refresh every account's catalog in the
+        // background while the previous snapshots keep serving.
+        for (const provider of adapters.keys()) refreshProviderCatalog(provider)
         poolAdapter?.invalidate()
         refreshRoutes()
       }
@@ -487,12 +508,25 @@ export function assembleRpc(deps: RpcDeps): void {
       resolveAttachments,
       streamIdleTimeoutMs,
       onWarn,
+      catalogStore: catalogStore(OLLAMA_CLOUD_ROUTE),
     })
     ollamaHandle = registerKeyRoute(
       credentialsCtx,
       OLLAMA_CLOUD_ROUTE,
       ollamaAdapter,
     )
+    catalogRefresher?.addSource(OLLAMA_CLOUD_ROUTE, {
+      targets: () =>
+        ollamaAdapter === undefined
+          ? []
+          : [
+              {
+                provider: OLLAMA_CLOUD_ROUTE,
+                hasCatalog: () => ollamaAdapter!.hasKnownCatalog(),
+                refresh: () => ollamaAdapter!.refreshCatalog(),
+              },
+            ],
+    })
   })
   // The web providers gate on the live effective switch, so a Settings save
   // enables or disables them without re-registering: registration alone does
@@ -696,9 +730,11 @@ export function assembleRpc(deps: RpcDeps): void {
       if (route === CURSOR_ROUTE) {
         cursorForgetCatalog()
         cursorNotifyPicker()
+        void catalogRefresher?.refresh(CURSOR_ROUTE)
       } else {
         ollamaAdapter?.invalidateModels()
         ollamaHandle?.replace([OLLAMA_CLOUD_ROUTE])
+        void catalogRefresher?.refresh(OLLAMA_CLOUD_ROUTE)
       }
     },
     // Host-only: the validation proves the committed credential by fingerprint,
@@ -862,7 +898,7 @@ export function assembleRpc(deps: RpcDeps): void {
         if (force) {
           if (provider === 'codex') codexVersion.invalidate()
           if (provider === 'claude') claudeVersion.invalidate()
-          adapter.clearAccountCatalog()
+          refreshProviderCatalog(provider)
           poolAdapter?.invalidate()
           refreshRoutes(provider)
         }
@@ -977,6 +1013,9 @@ export function assembleRpc(deps: RpcDeps): void {
           )
         }
         await preferences.set(provider, validated)
+        // A saved setting can change what an account's group lists; refresh
+        // only this provider's catalogs in the background.
+        refreshProviderCatalog(provider)
         poolAdapter?.invalidate()
         refreshRoutes()
       },
@@ -1040,6 +1079,7 @@ export function assembleRpc(deps: RpcDeps): void {
         // `listModels`, and let a web toggle take effect.
         ollamaAdapter?.invalidateModels()
         ollamaHandle?.replace([OLLAMA_CLOUD_ROUTE])
+        void catalogRefresher?.refresh(OLLAMA_CLOUD_ROUTE)
         syncOllamaWeb()
       },
       models: async (input, signal) => listOllamaModels(input, signal),

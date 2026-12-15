@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -10,6 +10,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 type Agent = NonNullable<ToolRunContext['agent']>
 import { CodexAdapter } from '../src/providers/codex.js'
+import { GrokAdapter } from '../src/providers/grok.js'
 import {
   ClaudeAdapter,
   CLAUDE_API_URL,
@@ -20,6 +21,21 @@ import { CODEX_VERSION_URL } from '../src/providers/codex-client-version.js'
 import { authFilePath, saveAccountSession } from '../src/auth/store.js'
 import * as plugin from '../src/index.js'
 import { createFakeConnection } from './fake-connection.js'
+import { installFakeCodex } from './fakes/fake-codex.js'
+
+// A plugin mounted here can leave a catalog refresh in flight across the end
+// of its test; restoring the real fetch would let that read reach a provider.
+// Keep the fallback offline and let each test install its own fixture stub.
+const realFetch = globalThis.fetch
+globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input)
+  if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(url))
+    return realFetch(input, init)
+  return Promise.reject(new Error('offline test fetch'))
+}) as typeof globalThis.fetch
+after(() => {
+  globalThis.fetch = realFetch
+})
 
 test('provider settings RPC edits picker visibility without losing the editor catalog or existing sessions', async () => {
   const home = await mkdtemp(join(tmpdir(), 'settings-rpc-'))
@@ -225,8 +241,8 @@ test('provider settings RPC edits picker visibility without losing the editor ca
     )
     assert.equal((await adapters.get('codex')!.listModels('codex')).length, 2)
   } finally {
-    globalThis.fetch = originalFetch
     await runtime.dispose()
+    globalThis.fetch = originalFetch
     CodexAdapter.prototype.resolveOwnModel = originalResolve
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
@@ -381,8 +397,8 @@ test('the Claude route serves the saved prompt-cache TTL override without a rest
       undefined,
     )
   } finally {
-    globalThis.fetch = original
     await runtime.dispose()
+    globalThis.fetch = original
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
     await rm(home, { recursive: true, force: true })
@@ -607,8 +623,278 @@ test('status reports each account alias and picker group without model discovery
       'a status read started no model discovery',
     )
   } finally {
-    globalThis.fetch = originalFetch
     await runtime.dispose()
+    globalThis.fetch = originalFetch
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('settings save, reload, and sign-out touch only the affected provider or account', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'settings-refresh-scope-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const ctx = new Context()
+  const adapters = new Map<string, AccountAwareAdapter>()
+  ctx.provide('llm', {
+    registerAdapter: (routes: string[], adapter: AccountAwareAdapter) => {
+      adapters.set(routes[0], adapter)
+      return Object.assign(() => {}, { replace: () => {} })
+    },
+  })
+  const connection = createFakeConnection()
+  ctx.provide('connection', connection.connection)
+  const clears: {
+    provider: string
+    account?: string
+    remove?: boolean
+  }[] = []
+  const refreshes: { provider: string; account: string }[] = []
+  const originalCodexClear = CodexAdapter.prototype.clearAccountCatalog
+  const originalGrokClear = GrokAdapter.prototype.clearAccountCatalog
+  const originalCodexRefresh = CodexAdapter.prototype.refreshOwnModels
+  const originalGrokRefresh = GrokAdapter.prototype.refreshOwnModels
+  CodexAdapter.prototype.clearAccountCatalog = function (account, options) {
+    clears.push({
+      provider: 'codex',
+      ...(account === undefined ? {} : { account }),
+      ...(options?.remove === undefined ? {} : { remove: options.remove }),
+    })
+    return originalCodexClear.call(this, account, options)
+  }
+  GrokAdapter.prototype.clearAccountCatalog = function (account, options) {
+    clears.push({
+      provider: 'grok',
+      ...(account === undefined ? {} : { account }),
+      ...(options?.remove === undefined ? {} : { remove: options.remove }),
+    })
+    return originalGrokClear.call(this, account, options)
+  }
+  CodexAdapter.prototype.refreshOwnModels = async (provider, account) => {
+    refreshes.push({ provider, account })
+    return []
+  }
+  GrokAdapter.prototype.refreshOwnModels = async (provider, account) => {
+    refreshes.push({ provider, account })
+    return []
+  }
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => {
+    throw new Error('offline fixture')
+  }) as typeof globalThis.fetch
+  const runtime = ctx.plugin(plugin, {
+    providers: ['codex', 'grok'],
+    pool: { enabled: false },
+    codexClientVersion: '0.153.4',
+  })
+  const waitFor = async (what: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 1000
+    while (Date.now() < deadline && !what())
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.ok(what(), 'the expected refresh was scheduled')
+  }
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    if (!connection.registered()) await runtime
+    assert.ok(connection.registered())
+    for (const adapter of adapters.values()) {
+      Object.assign(adapter, {
+        listOwnModels: async () => [],
+        resolveOwnModel: async (provider: string, model: string) => ({
+          provider,
+          id: model,
+          name: model,
+        }),
+      })
+    }
+    const codexKey = await saveAccountSession('codex', 'cx', {
+      accessToken: 'at',
+      refreshToken: 'rt',
+      expiresAt: Date.now() + 3_600_000,
+      accountId: 'cx',
+      idToken: '',
+    })
+    const grokKey = await saveAccountSession('grok', 'gk', {
+      accessToken: 'gt',
+      refreshToken: 'grt',
+      expiresAt: Date.now() + 3_600_000,
+      tokenEndpoint: 'https://auth.x.ai/token',
+    })
+    const call = (endpoint: string, payload: unknown) =>
+      connection.handler(endpoint, payload, new AbortController().signal)
+
+    clears.length = 0
+    refreshes.length = 0
+    assert.equal(
+      (
+        await call('setProviderSettings', {
+          provider: 'codex',
+          settings: {},
+        })
+      ).ok,
+      true,
+    )
+    assert.deepEqual(
+      clears.map(({ provider }) => provider),
+      ['codex'],
+      'a settings save clears only the saved provider',
+    )
+    await waitFor(() => refreshes.length > 0)
+    assert.deepEqual(
+      refreshes,
+      [{ provider: 'codex', account: codexKey }],
+      'a settings save refreshes only that provider, account by account',
+    )
+
+    clears.length = 0
+    refreshes.length = 0
+    assert.equal(
+      (
+        await call('providerSettings', {
+          provider: 'grok',
+          force: true,
+        })
+      ).ok,
+      true,
+    )
+    assert.deepEqual(
+      clears.map(({ provider }) => provider),
+      ['grok'],
+      'a forced reload clears only the requested provider',
+    )
+    await waitFor(() => refreshes.length > 0)
+    assert.deepEqual(refreshes, [{ provider: 'grok', account: grokKey }])
+
+    clears.length = 0
+    refreshes.length = 0
+    assert.equal(
+      (
+        await call('logout', {
+          provider: 'codex',
+          account: codexKey,
+        })
+      ).ok,
+      true,
+    )
+    assert.deepEqual(clears, [
+      { provider: 'codex', account: codexKey, remove: true },
+    ])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.deepEqual(
+      refreshes,
+      [],
+      'sign-out drops the account schedule instead of refreshing it',
+    )
+  } finally {
+    await runtime.dispose()
+    globalThis.fetch = originalFetch
+    CodexAdapter.prototype.clearAccountCatalog = originalCodexClear
+    GrokAdapter.prototype.clearAccountCatalog = originalGrokClear
+    CodexAdapter.prototype.refreshOwnModels = originalCodexRefresh
+    GrokAdapter.prototype.refreshOwnModels = originalGrokRefresh
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('signing in one account refreshes only that account', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'login-refresh-scope-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  installFakeCodex(t)
+  const ctx = new Context()
+  const adapters = new Map<string, AccountAwareAdapter>()
+  ctx.provide('llm', {
+    registerAdapter: (routes: string[], adapter: AccountAwareAdapter) => {
+      adapters.set(routes[0], adapter)
+      return Object.assign(() => {}, { replace: () => {} })
+    },
+  })
+  const connection = createFakeConnection()
+  ctx.provide('connection', connection.connection)
+  const clears: { account?: string; remove?: boolean }[] = []
+  const refreshes: string[] = []
+  const originalClear = CodexAdapter.prototype.clearAccountCatalog
+  const originalRefresh = CodexAdapter.prototype.refreshOwnModels
+  CodexAdapter.prototype.clearAccountCatalog = function (account, options) {
+    clears.push({
+      ...(account === undefined ? {} : { account }),
+      ...(options?.remove === undefined ? {} : { remove: options.remove }),
+    })
+    return originalClear.call(this, account, options)
+  }
+  CodexAdapter.prototype.refreshOwnModels = async (_provider, account) => {
+    refreshes.push(account)
+    return []
+  }
+  let runtime: ReturnType<typeof ctx.plugin> | undefined
+  try {
+    const existing = await saveAccountSession('codex', 'existing', {
+      accessToken: 'at-existing',
+      refreshToken: 'rt-existing',
+      expiresAt: Date.now() + 3_600_000,
+      accountId: 'existing',
+      idToken: '',
+    })
+    runtime = ctx.plugin(plugin, {
+      providers: ['codex'],
+      pool: { enabled: false },
+      codexClientVersion: '0.153.4',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    if (!connection.registered()) await runtime
+    assert.ok(connection.registered())
+    for (const adapter of adapters.values()) {
+      Object.assign(adapter, {
+        listOwnModels: async () => [],
+        resolveOwnModel: async (provider: string, model: string) => ({
+          provider,
+          id: model,
+          name: model,
+        }),
+      })
+    }
+    // Let the startup refresh for the existing account settle before login.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    clears.length = 0
+    refreshes.length = 0
+    const call = (endpoint: string, payload: unknown) =>
+      connection.handler(endpoint, payload, new AbortController().signal)
+    const login = await call('login', { provider: 'codex' })
+    assert.equal(login.ok, true)
+    if (!login.ok) return
+    const authorizeUrl = (login.value as { authorizeUrl: string }).authorizeUrl
+    const approval = await fetch(authorizeUrl, { redirect: 'manual' })
+    assert.equal(approval.status, 302)
+    const callback = approval.headers.get('location')
+    assert.ok(callback !== null)
+    assert.equal(
+      (await call('manual', { provider: 'codex', input: callback })).ok,
+      true,
+    )
+    const deadline = Date.now() + 1000
+    while (Date.now() < deadline && clears.length === 0)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(clears.length, 1)
+    const newKey = clears[0]?.account
+    assert.ok(newKey !== undefined && newKey !== existing)
+    assert.equal(
+      clears[0]?.remove,
+      undefined,
+      'login invalidates without removal',
+    )
+    assert.deepEqual(
+      refreshes,
+      [newKey],
+      'login refreshed only the newly signed-in account',
+    )
+  } finally {
+    await runtime?.dispose()
+    CodexAdapter.prototype.clearAccountCatalog = originalClear
+    CodexAdapter.prototype.refreshOwnModels = originalRefresh
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
     await rm(home, { recursive: true, force: true })

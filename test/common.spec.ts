@@ -1,6 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import {
+  CATALOG_REFRESH_PERIOD_MS,
+  CLAUDE_EXTRA_USAGE_REQUIRED,
+  ModelCatalogCache,
+  REQUEST_FAILURE_BACKOFF_MS,
+  claudeExtraUsageMessage,
   httpLlmError,
   oauthEndpointError,
   OAuthEndpointError,
@@ -671,4 +677,184 @@ test('OAuth omits arbitrary codes, ordinary diagnostics and non-JSON bodies', as
   )
   assert.equal(empty.message, 'fixture token endpoint error (HTTP 400)')
   assert.equal(empty.oauthCode, undefined)
+})
+
+test('catalog get serves a stale snapshot at once and bounds only a cold read', async (t) => {
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const cache = new ModelCatalogCache(undefined, CATALOG_REFRESH_PERIOD_MS)
+  const first = await cache.get(() => Promise.resolve([{ id: 'a', name: 'A' }]))
+  assert.deepEqual(
+    first.map((model) => model.id),
+    ['a'],
+  )
+  // Move past the refresh period: the snapshot stays usable for listing.
+  now += CATALOG_REFRESH_PERIOD_MS + 1
+  let listingCalls = 0
+  const stale = await cache.get(() => {
+    listingCalls += 1
+    return new Promise<{ id: string; name: string }[]>(() => undefined)
+  })
+  assert.deepEqual(
+    stale.map((model) => model.id),
+    ['a'],
+    'a stale snapshot answers the listing',
+  )
+  assert.equal(listingCalls, 0, 'the listing started no provider read')
+
+  // Before the change, the same stale snapshot waited for the bound when the
+  // read was held open. force() emulates that old get() path.
+  now += CATALOG_REFRESH_PERIOD_MS + 1
+  let forcedCalls = 0
+  const held = new Promise<{ id: string; name: string }[]>(() => undefined)
+  const bounded = Promise.race([
+    cache
+      .force(() => {
+        forcedCalls += 1
+        return held
+      })
+      .then(() => 'fetched' as const),
+    new Promise<'timeout'>((resolve) => {
+      setTimeout(() => resolve('timeout'), 10_000)
+    }),
+  ])
+  await new Promise((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(10_000)
+  assert.equal(await bounded, 'timeout', 'the old path waited the bound')
+  assert.equal(forcedCalls, 1)
+
+  // An empty cache still waits, then fails inside the same bound.
+  const cold = new ModelCatalogCache()
+  let coldCalls = 0
+  const pending = cold.get(() => {
+    coldCalls += 1
+    return new Promise<{ id: string; name: string }[]>(() => undefined)
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(10_000)
+  await assert.rejects(pending, /timed out/)
+  assert.equal(coldCalls, 1)
+  // The next listing does not retry before the failure backoff ends.
+  await assert.rejects(
+    cold.get(() => {
+      coldCalls += 1
+      return Promise.resolve([{ id: 'late', name: 'Late' }])
+    }),
+  )
+  assert.equal(coldCalls, 1, 'no retry inside the backoff')
+  now += REQUEST_FAILURE_BACKOFF_MS + 1
+  const recovered = await cold.get(() => {
+    coldCalls += 1
+    return Promise.resolve([{ id: 'late', name: 'Late' }])
+  })
+  assert.deepEqual(
+    recovered.map((model) => model.id),
+    ['late'],
+  )
+  assert.equal(coldCalls, 2)
+})
+
+test('catalog get failed first read does not retry before the backoff ends', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 5_000 })
+  const cache = new ModelCatalogCache()
+  let calls = 0
+  await assert.rejects(
+    cache.get(() => {
+      calls += 1
+      return Promise.reject(new Error('offline'))
+    }),
+    /offline/,
+  )
+  await assert.rejects(
+    cache.get(() => {
+      calls += 1
+      return Promise.resolve([{ id: 'a', name: 'A' }])
+    }),
+    /offline/,
+    'the cached failure is carried through the backoff',
+  )
+  assert.equal(calls, 1)
+  t.mock.timers.tick(REQUEST_FAILURE_BACKOFF_MS + 1)
+  const models = await cache.get(() => {
+    calls += 1
+    return Promise.resolve([{ id: 'a', name: 'A' }])
+  })
+  assert.deepEqual(
+    models.map((model) => model.id),
+    ['a'],
+  )
+  assert.equal(calls, 2)
+})
+
+test('catalog resolve keeps a stale model and its reasoning effort while a refresh is pending', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  const model = {
+    id: 'm',
+    name: 'M',
+    reasoning: {
+      efforts: [{ id: ReasoningEffortId('high'), name: 'High' }],
+      defaultEffort: ReasoningEffortId('high'),
+    },
+  }
+  await cache.resolve(() => Promise.resolve([model]))
+  const resolved = await cache.resolve(
+    () => new Promise<(typeof model)[]>(() => undefined),
+  )
+  assert.equal(resolved?.[0]?.reasoning?.defaultEffort, 'high')
+  assert.deepEqual(
+    resolved?.[0]?.reasoning?.efforts.map((effort) => effort.id),
+    ['high'],
+  )
+})
+
+test('Claude extra-usage rejection is classified locally without provider text', async () => {
+  const extraUsageBody = JSON.stringify({
+    type: 'error',
+    error: {
+      type: 'invalid_request_error',
+      message:
+        'Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going. ' +
+        secret,
+    },
+  })
+  const extra = await httpLlmError(
+    new Response(extraUsageBody, { status: 400 }),
+    'claude API',
+  )
+  assert.equal(extra.code, CLAUDE_EXTRA_USAGE_REQUIRED)
+  assert.equal(extra.failure.status, 400)
+  assert.equal(extra.message, claudeExtraUsageMessage())
+  assert.doesNotMatch(
+    extra.message,
+    /Third-party apps|plan limits|[^a-z]SHORT_SECRET/,
+  )
+  assert.equal(extra.failure.message, extra.message)
+  assert.equal(extra.cause, undefined)
+
+  const other = await httpLlmError(
+    new Response(
+      JSON.stringify({
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          message: 'max_tokens: customer-input SHORT_SECRET!',
+        },
+      }),
+      { status: 400 },
+    ),
+    'claude API',
+  )
+  assert.equal(other.code, 'HTTP_400')
+  assert.equal(
+    other.message,
+    `claude API error (HTTP 400, HTTP_400): ${marker}`,
+  )
+})
+
+test('Claude extra-usage message names the account and where to enable extra usage', () => {
+  const message = claudeExtraUsageMessage('Work')
+  assert.match(message, /Work/)
+  assert.match(message, /claude\.ai\/settings\/usage/)
+  assert.doesNotMatch(message, /SHORT_SECRET|Third-party/)
 })

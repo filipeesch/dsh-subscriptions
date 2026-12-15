@@ -62,6 +62,20 @@ export interface AccountAwareAdapter extends LlmAdapter {
     account: string,
   ): Promise<readonly LlmModelInfo[] | undefined>
   /**
+   * The provider's built-in rows served for an account with no known catalog,
+   * with no network. Listing falls back to them when the first read fails.
+   */
+  builtInOwnModels?(provider: string): readonly LlmModelInfo[]
+  /**
+   * Force one background catalog read for a connected account. Transient
+   * failures reject so the refresher can back off; a rejected or missing
+   * credential resolves as no models instead.
+   */
+  refreshOwnModels?(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[]>
+  /**
    * The account's own catalog for one request, without waiting for a refresh.
    * A stale snapshot answers while a bounded refresh runs, a cold cache stays
    * within the request's discovery bound, and `undefined` means nothing usable
@@ -95,8 +109,12 @@ export interface AccountAwareAdapter extends LlmAdapter {
     model: string,
     account?: string,
   ): Promise<LlmResolvedModelInfo>
-  /** Drop cached catalogs: one account, or every account when omitted (login/logout). */
-  clearAccountCatalog(account?: string): void
+  /**
+   * Invalidate cached catalogs: one account, or every account when omitted.
+   * By default the last known catalog keeps serving until its background
+   * refresh replaces it; `remove` drops the snapshot and stored entry (sign-out).
+   */
+  clearAccountCatalog(account?: string, options?: { remove?: boolean }): void
 }
 
 /** Options for {@link unionAccountCatalogs}. */

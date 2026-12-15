@@ -48,7 +48,10 @@ A provider-wide invalidation (a manual catalog reset) fences every account,
 including ones this provider has not opened yet, so a stale file whose clear is
 still in flight cannot seed itself on first read. Only a listing owned by the
 current account generation may reopen a fence: a reply that resolves after the
-invalidation cannot restore the eligibility it no longer describes.
+invalidation cannot restore the eligibility it no longer describes. A credential
+change or reload now refreshes in place, keeping the previous snapshot until the
+new read lands; sign-out removes the snapshot as described in the
+[cache-first catalog note](2026-12-15-cache-first-model-catalogs.md).
 
 Request-time catalog reads are bounded in real time, not only by an abort
 signal. An expired read abandons its refresh: the in-flight slot is released so

@@ -577,7 +577,11 @@ test('an address change while the key resolves cannot retarget the request', asy
     })
     release?.()
     await pending
-    assert.deepEqual(seen, [`${DEFAULT_OLLAMA_BASE_URL}/web_search`])
+    assert.deepEqual(
+      seen.filter((url) => url.includes('/web_search')),
+      [`${DEFAULT_OLLAMA_BASE_URL}/web_search`],
+      'the web request kept the address it started with',
+    )
   } finally {
     globalThis.fetch = offlineFetch
   }

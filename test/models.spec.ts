@@ -27,7 +27,10 @@ import {
 } from '../src/providers/claude.js'
 import { Config } from '../src/index.js'
 import { CopilotAdapter, fetchCopilotModels } from '../src/providers/copilot.js'
-import { ModelCatalogCache } from '../src/providers/common.js'
+import {
+  CLAUDE_EXTRA_USAGE_REQUIRED,
+  ModelCatalogCache,
+} from '../src/providers/common.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import type {
   CatalogPersistence,
@@ -393,12 +396,22 @@ test('codex catalog refresh invalidates all accounts and preserves configured ve
   adapter.clearAccountCatalog()
   assert.deepEqual(
     (await adapter.listModels('codex')).map((model) => model.id),
+    ['gpt-5.6-sol'],
+    'the previous catalog keeps serving until the background refresh lands',
+  )
+  assert.equal(calls.length, 2, 'clearing alone starts no provider read')
+  await Promise.all([
+    adapter.refreshOwnModels('codex', 'first'),
+    adapter.refreshOwnModels('codex', 'second'),
+  ])
+  assert.deepEqual(
+    (await adapter.listModels('codex')).map((model) => model.id),
     ['gpt-6-astra'],
   )
   assert.equal(
     calls.length,
     4,
-    'both accounts are fetched again within the TTL',
+    'both accounts are fetched again on their background refresh',
   )
 })
 
@@ -1007,6 +1020,55 @@ function claudeMessage(
   return { id: messageId, role, content, source: { kind: 'user' } }
 }
 
+test('claudeRequestBody sends the four mcp_ tool names unchanged', () => {
+  const names = [
+    'mcp_search_tools',
+    'mcp_describe_tool',
+    'mcp_execute_tool',
+    'mcp_authenticate_server',
+  ]
+  const body = claudeRequestBody(
+    {
+      provider: 'claude',
+      model: 'claude-opus-4-6',
+      messages: [],
+      tools: names.map((name) => ({
+        name,
+        description: 'host tool',
+        parameters: { type: 'object' },
+      })),
+    },
+    [],
+    1024,
+  )
+  assert.equal(
+    JSON.stringify(body),
+    '{"model":"claude-opus-4-6","max_tokens":1024,"system":[{"type":"text","text":"You are Claude Code, Anthropic\'s official CLI for Claude.","cache_control":{"type":"ephemeral"}}],"messages":[],"tools":[{"name":"mcp_authenticate_server","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_describe_tool","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_execute_tool","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_search_tools","description":"host tool","input_schema":{"type":"object"}}],"stream":true}',
+    'the request body is byte-identical with the host tool names unchanged',
+  )
+  assert.deepEqual(
+    (body.tools as { name: string }[]).map((tool) => tool.name).sort(),
+    [...names].sort(),
+  )
+})
+
+test('the Claude extra-usage code is outside the route retryable codes', () => {
+  const adapter = new ClaudeAdapter({
+    models: STATIC_CLAUDE,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(claudeSession),
+    discovery: false,
+  })
+  const policy = adapter.providerRetryPolicy('claude')
+  assert.ok(policy !== undefined)
+  assert.equal(policy.mode, 'normal')
+  if (policy.mode === 'normal')
+    assert.equal(
+      policy.retryableCodes.includes(CLAUDE_EXTRA_USAGE_REQUIRED),
+      false,
+    )
+})
+
 test('claudeRequestBody ships the cache breakpoints and never exceeds four', () => {
   const history: ConversationMessage[] = [
     claudeMessage('s0', 'system', 'opening'),
@@ -1517,7 +1579,9 @@ test('grok discovery keeps last-known reasoning when the CLI catalog fails', asy
     onWarn: (message) => warnings.push(message),
     catalogStore: store,
   })
-  await adapter.listModels('grok')
+  await adapter.refreshOwnModels('grok', 'acct')
+  const listed = await adapter.listModels('grok')
+  assert.ok(listed.some((model) => model.id === 'grok-4.6'))
   const resolved = await adapter.resolveModel('grok', 'grok-4.6')
   assert.deepEqual(
     resolved.reasoning?.efforts.map((effort) => effort.id),
@@ -1525,7 +1589,7 @@ test('grok discovery keeps last-known reasoning when the CLI catalog fails', asy
   )
   assert.equal(resolved.reasoning?.defaultEffort, 'high')
   assert.equal(resolved.context?.contextWindow, 500_000)
-  assert.match(warnings[0], /keeping last-known reasoning efforts/)
+  assert.match(warnings[0] ?? '', /keeping last-known reasoning efforts/)
   await settle()
   assert.equal(
     store.saved()?.models.find((model) => model.id === 'grok-4.6')?.reasoning
@@ -1561,7 +1625,7 @@ test('grok discovery keeps last-known reasoning when the CLI catalog omits a mod
     }),
     catalogStore: store,
   })
-  await adapter.listModels('grok')
+  await adapter.refreshOwnModels('grok', 'acct')
   const g46 = await adapter.resolveModel('grok', 'grok-4.6')
   assert.deepEqual(
     g46.reasoning?.efforts.map((effort) => effort.id),
@@ -1853,7 +1917,7 @@ test('grok listModels retries a 401 after a forced refresh before invalidating',
     fetchFn,
     catalogStore: store,
   })
-  const models = await adapter.listModels('grok')
+  const models = await adapter.refreshOwnModels('grok', 'acct')
   assert.deepEqual(
     models.map((model) => model.id),
     ['grok-4.6', 'grok-4.5', 'grok-build-0.1'],
@@ -1897,11 +1961,8 @@ test('grok listModels invalidates the catalog after a 401 that survives forced r
     fetchFn,
     catalogStore: store,
   })
-  const models = await adapter.listModels('grok')
-  assert.deepEqual(
-    models.map((model) => model.id),
-    ['grok-4'],
-  )
+  const models = await adapter.refreshOwnModels('grok', 'acct')
+  assert.deepEqual(models, [])
   await settle()
   assert.equal(store.saved(), undefined)
 })
@@ -2483,7 +2544,7 @@ test('listModels sits out a hanging non-default account instead of blocking the 
   assert.ok(Date.now() - started < 500)
 })
 
-test('clearAccountCatalog drops a non-default account cache so the next list refetches', async () => {
+test('clearAccountCatalog keeps a non-default snapshot until its refresh replaces it', async () => {
   const plus = { ...codexSession, accountId: 'plus' }
   const max = { ...codexSession, accountId: 'max' }
   const { fetchFn, calls } = fakeFetch(CODEX_MODELS_PAYLOAD)
@@ -2502,19 +2563,34 @@ test('clearAccountCatalog drops a non-default account cache so the next list ref
   await adapter.listOwnModels('codex', 'max')
   assert.equal(calls(), 1)
   adapter.clearAccountCatalog('max')
-  await adapter.listOwnModels('codex', 'max')
+  assert.equal(
+    (await adapter.listOwnModels('codex', 'max')).length,
+    2,
+    'the previous snapshot still lists',
+  )
+  assert.equal(calls(), 1, 'listing does not start a refresh')
+  await adapter.refreshOwnModels('codex', 'max')
   assert.equal(calls(), 2)
 })
 
-test('clearAccountCatalog invalidates the default persisted catalog', async () => {
+test('clearAccountCatalog keeps the default persisted catalog until removal or refresh', async () => {
   const { fetchFn, calls } = fakeFetch(CODEX_MODELS_PAYLOAD)
   const adapter = codexAdapter({ session: codexSession, fetchFn })
   await adapter.listOwnModels('codex', 'acct')
   await adapter.listOwnModels('codex', 'acct')
   assert.equal(calls(), 1)
   adapter.clearAccountCatalog('acct')
-  await adapter.listOwnModels('codex', 'acct')
+  assert.equal(
+    (await adapter.listOwnModels('codex', 'acct')).length,
+    2,
+    'the reload keeps serving the previous snapshot until the refresh lands',
+  )
+  assert.equal(calls(), 1)
+  await adapter.refreshOwnModels('codex', 'acct')
   assert.equal(calls(), 2)
+  adapter.clearAccountCatalog('acct', { remove: true })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(await adapter.lastKnownOwnModels('codex', 'acct'), undefined)
 })
 
 test('fetchCodexModels forwards the abort signal and rejects when it fires', async () => {
@@ -2589,13 +2665,14 @@ test('codex discovery failure serves the last discovered catalog instead of the 
       warnings.push(message)
     },
   })
+  await assert.rejects(adapter.refreshOwnModels('codex', 'acct'))
   const models = await adapter.listOwnModels('codex', 'acct')
   assert.deepEqual(
     models.map((model) => model.id),
     ['gpt-6-astra', 'gpt-5.5'],
   )
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /using the last discovered catalog/)
+  assert.match(warnings[0] ?? '', /using the last discovered catalog/)
   assert.deepEqual(
     await adapter
       .lastKnownOwnModels('codex', 'acct')
@@ -2625,10 +2702,10 @@ test('codex hides an account whose token is rejected again after a forced refres
       warnings.push(message)
     },
   })
-  assert.deepEqual(await adapter.listOwnModels('codex', 'acct'), [])
+  assert.deepEqual(await adapter.refreshOwnModels('codex', 'acct'), [])
   assert.equal(calls(), 2, 'one attempt, one retry after the forced refresh')
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /rejected the login/)
+  assert.match(warnings[0] ?? '', /rejected the login/)
   assert.equal(
     store.saved(),
     undefined,
@@ -2687,14 +2764,15 @@ test('codex persists a non-default account catalog and reads it back when discov
       warnings.push(message)
     },
   })
+  await assert.rejects(restarted.refreshOwnModels('codex', 'other'))
   assert.deepEqual(
     (await restarted.listOwnModels('codex', 'other')).map((model) => model.id),
     discovered.map((model) => model.id),
   )
-  assert.match(warnings[0], /last discovered catalog/)
+  assert.match(warnings[0] ?? '', /last discovered catalog/)
 
   // Logging the account out drops its snapshot from disk as well.
-  restarted.clearAccountCatalog('other')
+  restarted.clearAccountCatalog('other', { remove: true })
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(stores.get('other')?.saved(), undefined)
 })
@@ -2829,4 +2907,200 @@ test('invalidate drops the in-flight fetch so the next forced read uses the new 
     cache.lastKnown()?.map((model) => model.id),
     ['new-key-model'],
   )
+})
+
+function accountStoreMap() {
+  const stores = new Map<string, ReturnType<typeof memoryCatalogStore>>()
+  return {
+    stores,
+    storeFor: (account: string) => {
+      const existing = stores.get(account)
+      if (existing !== undefined) return existing
+      const store = memoryCatalogStore()
+      stores.set(account, store)
+      return store
+    },
+  }
+}
+
+function offlineFetch(): FetchFn {
+  return (() => Promise.reject(new Error('offline'))) as FetchFn
+}
+
+test('claude persists a second account catalog, keeps accounts apart, and removes it on sign-out', async () => {
+  const { stores, storeFor } = accountStoreMap()
+  const tokens = memoryAccounts({
+    first: { ...claudeSession, accessToken: 'at-first' },
+    second: { ...claudeSession, accessToken: 'at-second' },
+  })
+  const tokenOf = (init?: RequestInit): string =>
+    String(
+      (init?.headers as Record<string, string> | undefined)?.authorization ??
+        '',
+    ).replace(/^Bearer /, '')
+  const fetchFn: FetchFn = ((_input, init) =>
+    Promise.resolve(
+      Response.json({
+        data: [
+          {
+            id: `claude-${tokenOf(init)}`,
+            display_name: `Claude ${tokenOf(init)}`,
+          },
+        ],
+      }),
+    )) as FetchFn
+  const make = (fetch: FetchFn) =>
+    new ClaudeAdapter({
+      models: STATIC_CLAUDE,
+      streamIdleTimeoutMs: 1000,
+      tokens,
+      discovery: true,
+      catalogStore: memoryCatalogStore(),
+      accountCatalogStore: storeFor,
+      fetchFn: fetch,
+    })
+  const live = make(fetchFn)
+  const stored = await live.listOwnModels('claude', 'second')
+  assert.deepEqual(
+    stored.map((model) => model.id),
+    ['claude-at-second'],
+  )
+  assert.deepEqual(
+    stores
+      .get('second')
+      ?.saved()
+      ?.models.map((model) => model.id),
+    ['claude-at-second'],
+  )
+  const restarted = make(offlineFetch())
+  assert.deepEqual(
+    (await restarted.listOwnModels('claude', 'second')).map(
+      (model) => model.id,
+    ),
+    ['claude-at-second'],
+    'the second account lists its stored catalog without a network read',
+  )
+  assert.deepEqual(
+    (await restarted.listOwnModels('claude', 'first')).map((model) => model.id),
+    ['claude-opus-4-5'],
+    'an account without a catalog falls back to built-ins, never another account',
+  )
+  restarted.clearAccountCatalog('second', { remove: true })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(stores.get('second')?.saved(), undefined)
+})
+
+test('grok persists a second account catalog, keeps accounts apart, and removes it on sign-out', async () => {
+  const { stores, storeFor } = accountStoreMap()
+  const tokens = memoryAccounts({
+    first: { ...grokSession, accessToken: 'at-first' },
+    second: { ...grokSession, accessToken: 'at-second' },
+  })
+  const fetchFn: FetchFn = ((input, init) => {
+    if (String(input).includes('cli-chat-proxy'))
+      return Promise.resolve(Response.json({ data: [] }))
+    const token = String(
+      (init?.headers as Record<string, string> | undefined)?.authorization ??
+        '',
+    ).replace(/^Bearer /, '')
+    return Promise.resolve(Response.json({ data: [{ id: `grok-${token}` }] }))
+  }) as FetchFn
+  const make = (fetch: FetchFn) =>
+    new GrokAdapter({
+      models: STATIC_GROK,
+      streamIdleTimeoutMs: 1000,
+      tokens,
+      discovery: true,
+      catalogStore: memoryCatalogStore(),
+      accountCatalogStore: storeFor,
+      fetchFn: fetch,
+    })
+  const live = make(fetchFn)
+  assert.deepEqual(
+    (await live.listOwnModels('grok', 'second')).map((model) => model.id),
+    ['grok-at-second'],
+  )
+  assert.deepEqual(
+    stores
+      .get('second')
+      ?.saved()
+      ?.models.map((model) => model.id),
+    ['grok-at-second'],
+  )
+  const restarted = make(offlineFetch())
+  assert.deepEqual(
+    (await restarted.listOwnModels('grok', 'second')).map((model) => model.id),
+    ['grok-at-second'],
+  )
+  assert.deepEqual(
+    (await restarted.listOwnModels('grok', 'first')).map((model) => model.id),
+    ['grok-4'],
+  )
+  restarted.clearAccountCatalog('second', { remove: true })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(stores.get('second')?.saved(), undefined)
+})
+
+test('copilot persists a second account catalog, keeps accounts apart, and removes it on sign-out', async () => {
+  const { stores, storeFor } = accountStoreMap()
+  const tokens = memoryAccounts({
+    first: { ...copilotSession, accessToken: 'copilot-first' },
+    second: { ...copilotSession, accessToken: 'copilot-second' },
+  })
+  const fetchFn: FetchFn = ((_input, init) => {
+    const token = String(
+      (init?.headers as Record<string, string> | undefined)?.authorization ??
+        '',
+    ).replace(/^Bearer /, '')
+    return Promise.resolve(
+      Response.json({
+        data: [
+          {
+            id: `copilot-${token}`,
+            name: 'Copilot',
+            model_picker_enabled: true,
+            policy: { state: 'enabled' },
+          },
+        ],
+      }),
+    )
+  }) as FetchFn
+  const make = (fetch: FetchFn) =>
+    new CopilotAdapter({
+      models: [{ id: 'copilot-builtin', name: 'Copilot Builtin' }],
+      streamIdleTimeoutMs: 1000,
+      tokens,
+      discovery: true,
+      catalogStore: memoryCatalogStore(),
+      accountCatalogStore: storeFor,
+      fetchFn: fetch,
+    })
+  const live = make(fetchFn)
+  assert.deepEqual(
+    (await live.listOwnModels('copilot', 'second')).map((model) => model.id),
+    ['copilot-copilot-second'],
+  )
+  assert.deepEqual(
+    stores
+      .get('second')
+      ?.saved()
+      ?.models.map((model) => model.id),
+    ['copilot-copilot-second'],
+  )
+  const restarted = make(offlineFetch())
+  assert.deepEqual(
+    (await restarted.listOwnModels('copilot', 'second')).map(
+      (model) => model.id,
+    ),
+    ['copilot-copilot-second'],
+  )
+  assert.deepEqual(
+    (await restarted.listOwnModels('copilot', 'first')).map(
+      (model) => model.id,
+    ),
+    ['copilot-builtin'],
+  )
+  restarted.clearAccountCatalog('second', { remove: true })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(stores.get('second')?.saved(), undefined)
 })

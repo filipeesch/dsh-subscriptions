@@ -63,9 +63,11 @@ import type {
 } from './auth/store.js'
 import {
   DISCOVERY_TIMEOUT_MS,
+  pickerCatalogSignature,
   validateModels,
   withTimeout,
 } from './providers/common.js'
+import { CatalogRefresher } from './providers/catalog-refresher.js'
 import type { ModelEntry, ProviderUsage } from './providers/common.js'
 import { AccountTokenManager } from './providers/accounts.js'
 import type { AccountAwareAdapter } from './providers/accounts.js'
@@ -609,6 +611,7 @@ export class SubscriptionsAuthController implements AuthController {
     private readonly onAuthChanged: (
       provider: ProviderId,
       account?: string,
+      removed?: boolean,
     ) => void,
     /** Lazy attachment-store lookup for the `image` endpoint. */
     private readonly resolveAttachments: () => AttachmentStore | undefined,
@@ -1016,7 +1019,7 @@ export class SubscriptionsAuthController implements AuthController {
     this.deviceFlows.pending(provider)?.cancel()
     await deleteAccountSession(provider, account)
     this.lastError.delete(provider)
-    this.onAuthChanged(provider, account)
+    this.onAuthChanged(provider, account, true)
   }
 }
 
@@ -1224,14 +1227,23 @@ export function apply(ctx: Context, config: Config): void {
       (config.pool?.autoAccounts ?? config.pool?.autoFamilies ?? true),
     onWarn,
   })
-  const authChanged = (provider: ProviderId, account?: string): void => {
+  const catalogRefresher = new CatalogRefresher()
+  const authChanged = (
+    provider: ProviderId,
+    account?: string,
+    removed = false,
+  ): void => {
     if (provider === 'codex' || provider === 'grok')
       imagePool.clear(provider, account)
     // Login, logout, and credential death all pass through here; a copilot
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
     if (provider === 'copilot') clearCopilotReplay?.()
-    adapters.get(provider)?.clearAccountCatalog(account)
+    adapters
+      .get(provider)
+      ?.clearAccountCatalog(account, removed ? { remove: true } : undefined)
+    if (removed) catalogRefresher.drop(provider, account)
+    else void catalogRefresher.refresh(provider, account)
     poolHealth?.clear(provider, account)
     poolUsage?.invalidate(provider, account)
     poolAdapter?.invalidate()
@@ -1326,6 +1338,32 @@ export function apply(ctx: Context, config: Config): void {
     if (built.clearReplayState !== undefined)
       clearCopilotReplay = built.clearReplayState
     adapters.set(provider, built.adapter)
+    const builtTokens = accountTokens.get(provider)
+    const builtAdapter = adapters.get(provider)!
+    if (builtTokens !== undefined) {
+      catalogRefresher.addSource(provider, {
+        targets: async () => {
+          const accounts = (await builtTokens.list()).map((entry) => entry.key)
+          return accounts.map((account) => ({
+            provider,
+            account,
+            hasCatalog: async () =>
+              (await builtAdapter.lastKnownOwnModels?.(provider, account)) !==
+              undefined,
+            refresh: async () => {
+              await builtAdapter.refreshOwnModels?.(provider, account)
+            },
+            pickerSignature: async () =>
+              pickerCatalogSignature(
+                await builtAdapter.lastKnownOwnModels?.(provider, account),
+              ),
+            onCatalogChanged: () => {
+              refreshRoutes(provider)
+            },
+          }))
+        },
+      })
+    }
     handles.set(provider, register(provider, built.adapter))
     if (provider === 'codex') {
       codexAdapter = built.adapter as CodexAdapter
@@ -1596,6 +1634,20 @@ export function apply(ctx: Context, config: Config): void {
   const notifyCursorPicker = (): void => {
     cursorRouteHandle?.replace([CURSOR_ROUTE])
   }
+  catalogRefresher.addSource(CURSOR_ROUTE, {
+    targets: () =>
+      cursorAdapter === undefined
+        ? []
+        : [
+            {
+              provider: CURSOR_ROUTE,
+              hasCatalog: () => cursorAdapter!.hasKnownCatalog(),
+              // The adapter's own onCatalogApplied signature decides whether
+              // the picker is re-announced; no second announcement here.
+              refresh: () => cursorAdapter!.refreshCatalog(),
+            },
+          ],
+  })
   ctx.inject(['credentials'], (credentialsCtx) => {
     const resolveCredential = createCredentialResolver(credentialsCtx)
     const adapter = new CursorAdapter({
@@ -1629,9 +1681,10 @@ export function apply(ctx: Context, config: Config): void {
     })
     cursorAdapter = adapter
     cursorRouteHandle = registerKeyRoute(credentialsCtx, CURSOR_ROUTE, adapter)
-    // A stored catalog revalidates at plugin start, and its ids reach the
-    // public projection even before the first picker read.
-    void adapter.revalidateCatalog()
+    // A stored catalog reaches the public projection even before the first
+    // picker read; its refresh joins the shared background schedule.
+    void adapter.publishStoredCatalog()
+    void catalogRefresher.reconcile()
   })
   ctx.effect(
     () => () => {
@@ -1640,6 +1693,10 @@ export function apply(ctx: Context, config: Config): void {
     'dsh-subscriptions: cursor sessions',
   )
 
+  const refreshProviderCatalog = (provider: ProviderId): void => {
+    adapters.get(provider)?.clearAccountCatalog()
+    void catalogRefresher.refresh(provider)
+  }
   // Announce the account groups the stored accounts form on first load.
   refreshRoutes(undefined, true)
   assembleRpc({
@@ -1663,6 +1720,8 @@ export function apply(ctx: Context, config: Config): void {
     flows,
     deviceFlows,
     authChanged,
+    catalogRefresher,
+    refreshProviderCatalog,
     accountOf,
     SubscriptionsAuthController,
     resolveAttachments,
@@ -1724,6 +1783,13 @@ export function apply(ctx: Context, config: Config): void {
       return models.filter((model) => cursorEnabled(model.id)).length
     },
   })
+  ctx.effect(
+    () => () => {
+      catalogRefresher.dispose()
+    },
+    'dsh-subscriptions: catalog refresher',
+  )
+  void catalogRefresher.start()
 
   // Proactively keep keychain-bound Claude accounts synced with Claude Code's
   // own store (Keychain/file) every 5 minutes, so a session left idle between

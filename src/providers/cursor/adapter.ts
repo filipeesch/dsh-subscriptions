@@ -17,6 +17,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import {
+  CATALOG_REFRESH_PERIOD_MS,
   DISCOVERY_TIMEOUT_MS,
   ModelCatalogCache,
   withTimeout,
@@ -43,7 +44,6 @@ import {
 } from './runtime.js'
 import { imageRefs, readRequest, type CursorImageRef } from './transcript.js'
 
-const CATALOG_TTL_MS = 10 * 60_000
 /** Attachments are immutable, and every request carries the whole history: read each once. */
 const IMAGE_CACHE_SIZE = 64
 
@@ -126,7 +126,7 @@ export class CursorAdapter extends LlmAdapter {
     })
     this.catalog = new ModelCatalogCache(
       options.catalogPersistence ?? cursorCatalogStore(),
-      options.catalogTtlMs ?? CATALOG_TTL_MS,
+      options.catalogTtlMs ?? CATALOG_REFRESH_PERIOD_MS,
     )
   }
 
@@ -422,15 +422,39 @@ export class CursorAdapter extends LlmAdapter {
   }
 
   /**
-   * Drop the known catalog because the credential that produced it changed.
-   *
-   * The cache also drops its in-flight read and its seeded snapshot: a read
-   * started with the previous key must not serve the next validation, and the
-   * persisted catalog belongs to the account that key authenticated. The next
-   * discovery starts from the new credential.
+   * Let a background refresh replace the catalog because the credential that
+   * produced it changed. The previous snapshot keeps serving until the new
+   * read lands; the in-flight read and generation are dropped so a read
+   * started with the previous key cannot publish.
    */
   forgetCatalog(): void {
-    this.catalog.invalidate()
+    this.catalog.supersede()
+  }
+
+  /** Whether a usable catalog is already known for the current credential. */
+  async hasKnownCatalog(): Promise<boolean> {
+    if (this.lifetime.signal.aborted) return false
+    try {
+      const apiKey = await this.options.apiKey()
+      if (!apiKey) return false
+      await this.catalog.ready()
+      return this.catalog.lastKnown() !== undefined
+    } catch {
+      return false
+    }
+  }
+
+  /** Publish the stored seed's ids at start without reading the SDK. */
+  async publishStoredCatalog(): Promise<void> {
+    if (this.lifetime.signal.aborted) return
+    try {
+      const apiKey = await this.options.apiKey()
+      if (!apiKey) return
+      await this.catalog.ready()
+      this.publishKnownIds()
+    } catch {
+      // A startup publish is best effort; the picker still lists on demand.
+    }
   }
 
   /**
@@ -583,21 +607,8 @@ export class CursorAdapter extends LlmAdapter {
     fetcher: () => Promise<CursorCatalogModel[]>,
   ): Promise<readonly CursorCatalogModel[]> {
     await this.catalog.ready()
-    const fresh = this.catalog.cached()
-    if (fresh !== undefined) return fresh
     const known = this.catalog.lastKnown()
-    if (known !== undefined) {
-      // The refresh outcome serves the next read; the failure is a diagnostic.
-      void this.catalog
-        .force(fetcher)
-        .then((models) => this.catalogApplied(models))
-        .catch((error: unknown) => {
-          this.options.onWarn?.(
-            `Cursor catalog failed: ${safeError(error, 'list the models')}`,
-          )
-        })
-      return known
-    }
+    if (known !== undefined) return known
     try {
       const models = await this.catalog.get(fetcher)
       this.catalogApplied(models)

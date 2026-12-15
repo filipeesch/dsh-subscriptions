@@ -1,3 +1,35 @@
+## v0.10.0 — 2026-12-15
+
+- **The model picker no longer waits on provider discovery.** Listing models and
+  resolving a model serve each provider's and each connected account's last
+  known catalog immediately, stale or not, without a network read. Only a
+  provider or account with no known catalog waits, within the existing
+  ten-second bound, then lists the built-in models; a failed first read keeps
+  its five-second backoff. Catalogs refresh in the background every two hours at
+  a randomized offset, with jittered backoff from one minute to two hours on
+  failure while the last known catalog stays in use. The picker re-announces
+  only when model ids or names change. A withdrawn or added model can appear in
+  the picker up to two hours later; Reload and Cursor Refresh still read
+  immediately.
+- **Every connected account's catalog survives a restart.** Claude, Grok,
+  Copilot, and Antigravity store secondary-account catalogs beside Codex's, and
+  Claude gains the last-known fallback the group picker needs. A silent or
+  failing provider no longer empties an account group or borrows another
+  account's catalog. Sign-out removes the stored catalog.
+- **A change refreshes only what it affects.** Sign-in, a changed credential, a
+  provider settings save, a Cursor key save, and a manual reload keep serving
+  the previous catalog while refreshing only the affected provider or account in
+  the background; a refresh started before the change cannot publish its result.
+  Cursor and Ollama Cloud join the same two-hour period, with Ollama Cloud's
+  discovered enrichment now stored.
+- **A Claude turn rejected for extra usage explains itself.** Anthropic's HTTP
+  400 `invalid_request_error` about third-party apps drawing from extra usage
+  now fails with `CLAUDE_EXTRA_USAGE_REQUIRED` and a local message naming the
+  account's alias or label and `claude.ai/settings/usage`, or to choose another
+  account. The provider's response body stays omitted; every other 400 keeps
+  `HTTP_400`. The failure is not retried and the request is not moved to another
+  account. Request bodies and `mcp_*` tool names are unchanged.
+
 ## v0.9.0 — 2026-12-14
 
 - **Each connected account is its own model-picker group.** With two or more

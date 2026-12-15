@@ -31,7 +31,11 @@ import type {
 } from '../src/providers/pool-family.js'
 import { memberKey, PoolHealthRegistry } from '../src/providers/pool-health.js'
 import { PoolUsageTracker } from '../src/providers/pool-usage.js'
-import { httpLlmError, OAuthEndpointError } from '../src/providers/common.js'
+import {
+  CLAUDE_EXTRA_USAGE_REQUIRED,
+  httpLlmError,
+  OAuthEndpointError,
+} from '../src/providers/common.js'
 import type { ProviderUsage } from '../src/providers/common.js'
 import type { ProviderId } from '../src/auth/store.js'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
@@ -1098,6 +1102,22 @@ test('stream: request-fault failures rethrow without trying other accounts', asy
     collect(pool.stream(OPTIONS)),
     (error: unknown) =>
       error instanceof LlmError && error.code === 'CONTEXT_WINDOW_EXCEEDED',
+  )
+  assert.deepEqual(codex.accounts, ['a1'])
+  assert.equal(health.isAvailable(memberKey('codex', 'a1', 'm')), true)
+})
+
+test('stream: Claude extra-usage failures rethrow without trying other accounts', async () => {
+  const codex = new FakeAdapter((_options, account) =>
+    account === 'a1'
+      ? serveFail(new LlmError('extra usage', CLAUDE_EXTRA_USAGE_REQUIRED))
+      : serveOk('a2'),
+  )
+  const { pool, health } = makePool({ codex })
+  await assert.rejects(
+    collect(pool.stream(OPTIONS)),
+    (error: unknown) =>
+      error instanceof LlmError && error.code === CLAUDE_EXTRA_USAGE_REQUIRED,
   )
   assert.deepEqual(codex.accounts, ['a1'])
   assert.equal(health.isAvailable(memberKey('codex', 'a1', 'm')), true)

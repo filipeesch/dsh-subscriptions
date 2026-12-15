@@ -200,6 +200,72 @@ export async function readBoundedJson(
   }
 }
 
+/** Failure code for a Claude request Anthropic rejects for unenabled extra usage. */
+export const CLAUDE_EXTRA_USAGE_REQUIRED = 'CLAUDE_EXTRA_USAGE_REQUIRED'
+
+/**
+ * Compose the local explanation for an extra-usage rejection. It names the
+ * account when known and the place to enable extra usage, and never includes
+ * provider response text.
+ * @param accountName - the account's alias or label, when known.
+ * @returns the message shown to the reader.
+ */
+export function claudeExtraUsageMessage(accountName?: string): string {
+  const account =
+    accountName === undefined || accountName.length === 0
+      ? 'this Claude account'
+      : accountName
+  return `Claude requires extra usage for ${account}; add extra usage at claude.ai/settings/usage, or choose another account.`
+}
+
+/** Account keys attached to failures that need the serving account named later. */
+const failureAccounts = new WeakMap<object, string>()
+
+/**
+ * Remember which account produced a failure without widening its serialized
+ * failure shape.
+ * @param error - the thrown failure.
+ * @param account - the serving account key.
+ */
+export function attachFailureAccount(error: unknown, account: string): void {
+  if (typeof error === 'object' && error !== null)
+    failureAccounts.set(error, account)
+}
+
+/**
+ * Read the account attached to a failure, when one was recorded.
+ * @param error - the thrown failure.
+ * @returns the account key, or undefined.
+ */
+export function failureAccountOf(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null
+    ? failureAccounts.get(error)
+    : undefined
+}
+
+/** Recognize Anthropic's extra-usage invalid-request rejection from its body. */
+function isClaudeExtraUsageError(body: string): boolean {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return false
+  }
+  if (typeof parsed !== 'object' || parsed === null) return false
+  const error = (parsed as { error?: unknown }).error
+  if (typeof error !== 'object' || error === null) return false
+  const detail = error as { type?: unknown; message?: unknown }
+  if (
+    detail.type !== 'invalid_request_error' ||
+    typeof detail.message !== 'string'
+  )
+    return false
+  return (
+    /extra usage/i.test(detail.message) &&
+    /(?:third-party apps|plan limits)/i.test(detail.message)
+  )
+}
+
 /** Optional per-call hooks {@link httpLlmError} uses to read a rate-limit window. */
 export interface HttpLlmErrorOptions {
   /**
@@ -244,16 +310,21 @@ export async function httpLlmError(
   let code: string
   if (response.status === 401 || response.status === 403) code = 'AUTH'
   else if (response.status === 429) code = 'RATE_LIMIT'
+  else if (response.status === 400 && isClaudeExtraUsageError(body))
+    code = CLAUDE_EXTRA_USAGE_REQUIRED
   else if (isQuotaExceededError(shown)) code = QUOTA_EXCEEDED_CODE
   else if (response.status === 400 && isContextWindowExceededError(shown))
     code = CONTEXT_WINDOW_EXCEEDED_CODE
   else if (response.status === 408 || response.status === 504) code = 'TIMEOUT'
   else if (response.status >= 500) code = 'SERVER'
   else code = `HTTP_${String(response.status)}`
-  const message = providerDiagnostic(
-    `${label} error (HTTP ${String(response.status)}, ${code})`,
-    body.length > 0,
-  )
+  const message =
+    code === CLAUDE_EXTRA_USAGE_REQUIRED
+      ? claudeExtraUsageMessage()
+      : providerDiagnostic(
+          `${label} error (HTTP ${String(response.status)}, ${code})`,
+          body.length > 0,
+        )
   const now = Date.now()
   // The provider's reader runs on a 429 and nowhere else. Providers attach
   // their rate-limit headers to every response, so reading them on a transient
@@ -865,14 +936,33 @@ export async function discoverAcrossAccounts(
   return undefined
 }
 
-/** How long a discovered catalog is trusted before re-fetching. */
-export const DISCOVERY_TTL_MS = 5 * 60_000
+/** How often every provider and account catalog is refreshed in the background. */
+export const CATALOG_REFRESH_PERIOD_MS = 2 * 60 * 60_000
 
 /**
- * How long a request-time read serves the fallback after a failed discovery
- * instead of re-asking the endpoint. Explicit listing is not affected.
+ * How long a read serves the fallback after a failed discovery instead of
+ * re-asking the endpoint. Both request-time reads and cold listings honor it.
  */
 export const REQUEST_FAILURE_BACKOFF_MS = 5_000
+
+/**
+ * Picker-visible signature of a catalog: the set of model ids and display
+ * names. Order changes and capability metadata changes alone do not alter it.
+ * @param models - the listed rows, or undefined when nothing is known.
+ * @returns a stable signature to compare before and after a refresh.
+ */
+export function pickerCatalogSignature(
+  models: readonly { id: string; name?: string }[] | undefined,
+): string {
+  if (models === undefined) return ''
+  return [
+    ...new Set(
+      models.map((model) => `${model.id}\u0000${model.name ?? model.id}`),
+    ),
+  ]
+    .sort()
+    .join('\n')
+}
 
 /** A durable snapshot of one provider's discovered catalog. */
 export interface CatalogSnapshot<Model = DiscoveredModel> {
@@ -910,18 +1000,20 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
   private seeded: Promise<void> | undefined
   /** Set by {@link invalidate} so an in-flight disk read cannot resurrect dropped state. */
   private seedDisabled = false
-  /** Bumped by {@link invalidate} so a loser in-flight fetch cannot write back. */
+  /** Bumped by {@link invalidate} and {@link supersede} so a loser fetch cannot write back. */
   private generation = 0
   /** Identity of the latest refresh, so an abandoned attempt cannot publish. */
   private attemptSeq = 0
-  /** Attempts a request read gave up on: their late replies are discarded. */
+  /** Attempts a read gave up on: their late replies are discarded. */
   private readonly abandoned = new Set<number>()
-  /** When the last fetch failed, so a request read serves its fallback instead of retrying. */
+  /** When the last fetch failed, so reads serve the fallback instead of retrying. */
   private failedAt: number | undefined
+  /** The failure that set {@link failedAt}, rethrown while the backoff lasts. */
+  private lastError: unknown
 
   constructor(
     private readonly persistence?: CatalogPersistence<Model>,
-    private readonly ttlMs = DISCOVERY_TTL_MS,
+    private readonly ttlMs = CATALOG_REFRESH_PERIOD_MS,
     options: { seedFromDisk?: boolean } = {},
   ) {
     // A cache fenced by an invalidation may still persist what it fetches; it
@@ -985,6 +1077,7 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
         if (this.generation !== gen || this.abandoned.delete(attempt))
           return models
         this.failedAt = undefined
+        this.lastError = undefined
         const snapshot: CatalogSnapshot<Model> = { at: Date.now(), models }
         this.entry = snapshot
         // Write-through is fire-and-forget: a failed save only costs durability.
@@ -993,8 +1086,11 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
       })
       .catch((error: unknown) => {
         // Cancellation says nothing about the endpoint; only a real failure
-        // makes the next request read serve the fallback instead of retrying.
-        if (!isAbortShaped(error)) this.failedAt = Date.now()
+        // makes the next read serve the fallback instead of retrying.
+        if (!isAbortShaped(error)) {
+          this.failedAt = Date.now()
+          this.lastError = error
+        }
         throw error
       })
       .finally(() => {
@@ -1006,14 +1102,54 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
   }
 
   /**
-   * Return the cached catalog when fresh, otherwise fetch and cache it.
+   * Return the last known catalog without starting or awaiting a network
+   * read, stale or not. Only an empty cache fetches, bounded by
+   * {@link DISCOVERY_TIMEOUT_MS}; a cold read whose previous failure is still
+   * inside the backoff fails without calling the fetcher again.
    * @param fetcher - performs the provider's model-list request.
    * @returns the discovered models.
-   * @throws the fetcher's failure (the `listModels` caller warns and falls back).
+   * @throws the fetcher's failure or the cold-read deadline (the `listModels`
+   *   caller warns and falls back).
    */
   async get(fetcher: () => Promise<Model[]>): Promise<readonly Model[]> {
     await this.ensureSeeded()
-    return this.cached() ?? this.refresh(fetcher)
+    const known = this.entry?.models
+    if (known !== undefined) return known
+    if (
+      this.inflight === undefined &&
+      this.failedAt !== undefined &&
+      Date.now() - this.failedAt < REQUEST_FAILURE_BACKOFF_MS
+    ) {
+      throw (
+        this.lastError ?? new Error('model catalog discovery failed recently')
+      )
+    }
+    const shared = this.inflight ?? this.refresh(fetcher)
+    return this.getBounded(shared, this.attemptSeq)
+  }
+
+  /** Wait for one cold fetch within the discovery bound, abandoning it on expiry. */
+  private async getBounded(
+    shared: Promise<Model[]>,
+    attempt: number,
+  ): Promise<readonly Model[]> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expiry = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), DISCOVERY_TIMEOUT_MS)
+    })
+    try {
+      const outcome = await Promise.race([shared, expiry])
+      if (outcome === 'timeout') {
+        this.abandon(attempt)
+        const error = new Error('model catalog discovery timed out')
+        this.failedAt = Date.now()
+        this.lastError = error
+        throw error
+      }
+      return outcome
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**
@@ -1137,7 +1273,20 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
     this.inflight = undefined
   }
 
-  /** Drop the cached catalog (e.g. after a 401 proved the credential changed). */
+  /**
+   * Stop accepting the in-flight fetch and let the next refresh replace the
+   * snapshot, while keeping the last known catalog and its stored entry in use
+   * until then. A generation bump discards any reply started before this call.
+   */
+  supersede(): void {
+    this.generation += 1
+    this.inflight = undefined
+    this.abandoned.clear()
+    this.failedAt = undefined
+    this.lastError = undefined
+  }
+
+  /** Drop the cached catalog (e.g. after a 401 proved the credential changed or sign-out). */
   invalidate(): void {
     this.generation += 1
     this.entry = undefined
@@ -1145,6 +1294,7 @@ export class ModelCatalogCache<Model = DiscoveredModel> {
     this.seedDisabled = true
     this.abandoned.clear()
     this.failedAt = undefined
+    this.lastError = undefined
     void this.persistence?.clear().catch(() => undefined)
   }
 }
