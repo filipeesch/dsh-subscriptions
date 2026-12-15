@@ -170,6 +170,16 @@ fuller rationale and trade-offs live in the
 
 ## Claude extra-usage failure
 
+The Claude route sends every host tool whose name starts with `mcp_` under
+`dsh_` plus the original name, in the request's tool list and in replayed
+assistant tool calls, and restores the original name when the model calls it.
+This is always on for every Claude account and has no setting. A tool whose
+alias equals another registered tool's name is sent unchanged and reported as a
+warning, so in that one case a raw `mcp_` name can still reach the request.
+Anthropic may change which names it classifies as third-party; the alias and its
+risks are recorded in the
+[tool alias note](../.agents/notes/implemented/provider/2026-12-15-claude-mcp-tool-name-alias.md).
+
 When Anthropic rejects a Claude request with HTTP 400 `invalid_request_error`
 saying that third-party apps draw from extra usage, the turn fails with code
 `CLAUDE_EXTRA_USAGE_REQUIRED` and a message the plugin composes itself. It names
@@ -179,5 +189,4 @@ provider's response body stays omitted, and every other HTTP 400 keeps
 `HTTP_400` and its current message.
 
 The rejection is not retried and the request is not sent through another
-account. The plugin does not rename, omit, or rewrite the `mcp_*` tools to avoid
-it.
+account, even when the request already carries the aliased tool names.

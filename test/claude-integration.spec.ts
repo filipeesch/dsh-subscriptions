@@ -14,7 +14,11 @@
  */
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { MessageId, type GenerateOptions } from '@deepseek-ai/dsh-llm'
+import {
+  MessageId,
+  type GenerateOptions,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm'
 import { OAuthFlowManager, type OAuthAttempt } from '../src/auth/oauth-flow.js'
 import type { ClaudeSession } from '../src/auth/store.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
@@ -24,6 +28,7 @@ import {
 } from '../src/providers/account-preferences.js'
 import {
   CLAUDE_EXTRA_USAGE_REQUIRED,
+  claudeExtraUsageMessage,
   pickerCatalogSignature,
 } from '../src/providers/common.js'
 import type { CatalogPersistence, FetchFn } from '../src/providers/common.js'
@@ -52,6 +57,64 @@ import {
 } from './fakes/fake-claude.js'
 
 const cliVersion = async (): Promise<string> => CLAUDE_CLI_FALLBACK_VERSION
+
+/** Anthropic SSE carrying one tool_use block under the given wire name. */
+function anthropicToolUseSse(name: string): string {
+  const events: [string, Record<string, unknown>][] = [
+    [
+      'message_start',
+      {
+        type: 'message_start',
+        message: {
+          id: 'msg_1',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-opus-4-6',
+          usage: { input_tokens: 8, output_tokens: 1 },
+        },
+      },
+    ],
+    [
+      'content_block_start',
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu-1', name },
+      },
+    ],
+    [
+      'content_block_delta',
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json: '{"query":' },
+      },
+    ],
+    [
+      'content_block_delta',
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json: '"hello"}' },
+      },
+    ],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    [
+      'message_delta',
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'tool_use' },
+        usage: { output_tokens: 5 },
+      },
+    ],
+    ['message_stop', { type: 'message_stop' }],
+  ]
+  return events
+    .map(
+      ([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+    )
+    .join('')
+}
 
 interface VirtualLogin {
   fake: FakeClaude
@@ -273,6 +336,283 @@ test('claude: a model run streams text through the real adapter', async (t) => {
   assert.equal(body.model, 'claude-opus-4-6')
   assert.equal(body.stream, true)
 })
+
+test('claude: mcp_ tools travel aliased and calls return under the host name', async (t) => {
+  const { fake, session } = await virtualLogin(t, {
+    apiResponse: () =>
+      new Response(anthropicToolUseSse('dsh_mcp_search_tools'), {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+  })
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+    tokens: claudeTokensFor(session),
+    discovery: false,
+    streamIdleTimeoutMs: 5000,
+  })
+  const tools = [
+    {
+      name: 'mcp_search_tools',
+      description: 'host tool',
+      parameters: { type: 'object' },
+    },
+    { name: 'bash', description: 'shell', parameters: { type: 'object' } },
+  ]
+  const userMessage = {
+    id: MessageId('user'),
+    role: 'user' as const,
+    source: { kind: 'user' as const },
+    content: [{ type: 'text' as const, text: 'find it' }],
+  }
+  const first: StreamChunk[] = []
+  for await (const chunk of adapter.stream({
+    provider: 'claude',
+    model: 'claude-opus-4-6',
+    messages: [userMessage],
+    tools,
+  }))
+    first.push(chunk)
+
+  const apiCalls = () =>
+    fake.calls.filter((call) => call.url === CLAUDE_API_URL)
+  const firstBody = JSON.parse(apiCalls()[0]?.bodyText ?? '{}') as {
+    tools?: { name: string }[]
+  }
+  const sentNames = (firstBody.tools ?? []).map((tool) => tool.name)
+  assert.deepEqual(sentNames, ['bash', 'dsh_mcp_search_tools'])
+  assert.ok(sentNames.every((name) => !name.startsWith('mcp_')))
+
+  // The fake answers with the alias; the host must see the registered name in
+  // every chunk and in the assembled call.
+  const deltas = first.filter(
+    (chunk): chunk is Extract<StreamChunk, { type: 'tool-call-delta' }> =>
+      chunk.type === 'tool-call-delta',
+  )
+  assert.ok(deltas.length > 0)
+  assert.ok(deltas.every((chunk) => chunk.name === 'mcp_search_tools'))
+  const finalCalls = first.flatMap((chunk) =>
+    chunk.type === 'block-end' && chunk.block.type === 'tool-call'
+      ? [chunk.block]
+      : [],
+  )
+  assert.equal(finalCalls.length, 1)
+  const call = finalCalls[0]
+  assert.ok(call !== undefined)
+
+  // The next turn replays the host call name and the request aliases it.
+  const history: GenerateOptions['messages'] = [
+    userMessage,
+    {
+      id: MessageId('assistant'),
+      role: 'assistant',
+      content: [
+        {
+          type: 'tool-call',
+          id: call.id,
+          name: call.name,
+          arguments: call.arguments,
+        },
+      ],
+      source: { kind: 'model', provider: 'claude', model: 'claude-opus-4-6' },
+    },
+    {
+      id: MessageId('tool'),
+      role: 'tool',
+      toolCallId: call.id,
+      content: [{ type: 'text', text: 'found' }],
+      source: { kind: 'tool', callId: call.id },
+    },
+  ]
+  for await (const _ of adapter.stream({
+    provider: 'claude',
+    model: 'claude-opus-4-6',
+    messages: history,
+    tools,
+  })) {
+    /* drain */
+  }
+  const secondBody = JSON.parse(apiCalls()[1]?.bodyText ?? '{}') as {
+    messages?: { role: string; content: Record<string, unknown>[] }[]
+  }
+  const toolUse = secondBody.messages
+    ?.flatMap((message) => message.content)
+    .find((block) => block.type === 'tool_use')
+  assert.equal(toolUse?.name, 'dsh_mcp_search_tools')
+})
+
+test('claude: a colliding alias is skipped without duplicating a sent name', async (t) => {
+  const { fake, session } = await virtualLogin(t)
+  const warnings: string[] = []
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+    tokens: claudeTokensFor(session),
+    discovery: false,
+    streamIdleTimeoutMs: 5000,
+    onWarn: (message) => warnings.push(message),
+  })
+  for await (const _ of adapter.stream({
+    provider: 'claude',
+    model: 'claude-opus-4-6',
+    messages: [
+      {
+        id: MessageId('user'),
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'hello' }],
+      },
+    ],
+    tools: [
+      {
+        name: 'mcp_x',
+        description: 'host tool',
+        parameters: { type: 'object' },
+      },
+      {
+        name: 'dsh_mcp_x',
+        description: 'host tool',
+        parameters: { type: 'object' },
+      },
+    ],
+  })) {
+    /* drain */
+  }
+  const apiCall = fake.calls.find((call) => call.url === CLAUDE_API_URL)
+  const body = JSON.parse(apiCall?.bodyText ?? '{}') as {
+    tools?: { name: string }[]
+  }
+  const sent = (body.tools ?? []).map((tool) => tool.name)
+  assert.deepEqual(sent, ['dsh_mcp_x', 'mcp_x'])
+  assert.equal(new Set(sent).size, sent.length)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0] ?? '', /mcp_x/)
+  assert.match(warnings[0] ?? '', /dsh_mcp_x/)
+  assert.ok(!warnings[0]?.includes(session.accessToken))
+})
+
+test('claude: a collision warning is reported once per distinct skipped name', async (t) => {
+  const { session } = await virtualLogin(t)
+  const warnings: string[] = []
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+    tokens: claudeTokensFor(session),
+    discovery: false,
+    streamIdleTimeoutMs: 5000,
+    onWarn: (message) => warnings.push(message),
+  })
+  const callWith = async (names: string[]): Promise<void> => {
+    for await (const _ of adapter.stream({
+      provider: 'claude',
+      model: 'claude-opus-4-6',
+      messages: [
+        {
+          id: MessageId('user'),
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'hello' }],
+        },
+      ],
+      tools: names.map((name) => ({
+        name,
+        description: 'host tool',
+        parameters: { type: 'object' },
+      })),
+    })) {
+      /* drain */
+    }
+  }
+  await callWith(['mcp_x', 'dsh_mcp_x'])
+  await callWith(['mcp_x', 'dsh_mcp_x'])
+  assert.equal(warnings.length, 1, 'the same collision warns only once')
+  assert.match(warnings[0] ?? '', /mcp_x/)
+
+  await callWith(['mcp_y', 'dsh_mcp_y'])
+  assert.equal(warnings.length, 2, 'a different collision warns again')
+  assert.match(warnings[1] ?? '', /mcp_y/)
+  assert.ok(!warnings[1]?.includes(session.accessToken))
+})
+
+test('claude: a 401 retry resends the same aliased body and restores the call', async (t) => {
+  let apiResponses = 0
+  const { fake, session } = await virtualLogin(t, {
+    apiResponse: () => {
+      apiResponses += 1
+      if (apiResponses === 1) {
+        return new Response(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'authentication_error',
+              message: 'expired token',
+            },
+          }),
+          {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          },
+        )
+      }
+      return new Response(anthropicToolUseSse('dsh_mcp_search_tools'), {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    },
+  })
+  const adapter = new ClaudeAdapter({
+    models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+    tokens: claudeTokensFor(session),
+    discovery: false,
+    streamIdleTimeoutMs: 5000,
+  })
+  const chunks: StreamChunk[] = []
+  for await (const chunk of adapter.stream({
+    provider: 'claude',
+    model: 'claude-opus-4-6',
+    messages: [
+      {
+        id: MessageId('user'),
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'find it' }],
+      },
+    ],
+    tools: [
+      {
+        name: 'mcp_search_tools',
+        description: 'host tool',
+        parameters: { type: 'object' },
+      },
+      { name: 'bash', description: 'shell', parameters: { type: 'object' } },
+    ],
+  })) {
+    chunks.push(chunk)
+  }
+  assert.equal(apiResponses, 2, 'the 401 is retried once')
+  const apiCalls = fake.calls.filter((call) => call.url === CLAUDE_API_URL)
+  assert.equal(apiCalls.length, 2)
+  const firstBody = apiCalls[0]?.bodyText ?? ''
+  const retryBody = apiCalls[1]?.bodyText ?? ''
+  assert.equal(retryBody, firstBody, 'the retry sends the same aliased body')
+  const sentBody = JSON.parse(retryBody) as { tools?: { name: string }[] }
+  const sentNames = (sentBody.tools ?? []).map((tool) => tool.name)
+  assert.deepEqual(sentNames, ['bash', 'dsh_mcp_search_tools'])
+  assert.ok(sentNames.every((name) => !name.startsWith('mcp_')))
+
+  const deltas = chunks.filter(
+    (chunk): chunk is Extract<StreamChunk, { type: 'tool-call-delta' }> =>
+      chunk.type === 'tool-call-delta',
+  )
+  assert.ok(deltas.length > 0)
+  assert.ok(deltas.every((chunk) => chunk.name === 'mcp_search_tools'))
+  const finalCalls = chunks.flatMap((chunk) =>
+    chunk.type === 'block-end' && chunk.block.type === 'tool-call'
+      ? [chunk.block]
+      : [],
+  )
+  assert.deepEqual(
+    finalCalls.map((call) => call.name),
+    ['mcp_search_tools'],
+  )
+})
+
 test('claude: the enterprise budget shape reads through the virtual provider', async (t) => {
   // A seat metered by a dollar ceiling reports no plan bucket at all; the same
   // fixture answers that shape so the reader runs end to end, not only against
@@ -398,6 +738,88 @@ test('claude: extra-usage rejection names the account and hides provider text', 
       },
     )
     assert.equal(calls, 1, 'the rejected request is not retried')
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('claude: a rejection despite aliased tool names keeps the extra-usage failure', async (t) => {
+  const { session } = await virtualLogin(t)
+  const previous = globalThis.fetch
+  const body = JSON.stringify({
+    type: 'error',
+    error: {
+      type: 'invalid_request_error',
+      message:
+        'Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going. SHORT_SECRET!',
+    },
+  })
+  let calls = 0
+  let sentBody = ''
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    calls += 1
+    sentBody = typeof init?.body === 'string' ? init.body : ''
+    return new Response(body, {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch
+  try {
+    const adapter = new ClaudeAdapter({
+      models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+      tokens: claudeTokensFor(session),
+      discovery: false,
+      streamIdleTimeoutMs: 5000,
+    })
+    await assert.rejects(
+      (async () => {
+        for await (const _ of adapter.stream({
+          provider: 'claude',
+          model: 'claude-opus-4-6',
+          messages: [
+            {
+              id: MessageId('user'),
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'hi' }],
+            },
+          ],
+          tools: [
+            {
+              name: 'mcp_search_tools',
+              description: 'host tool',
+              parameters: { type: 'object' },
+            },
+          ],
+        })) {
+          /* collect */
+        }
+      })(),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        const failure = error as Error & {
+          code?: string
+          cause?: unknown
+          failure?: { status?: number }
+        }
+        assert.equal(failure.code, CLAUDE_EXTRA_USAGE_REQUIRED)
+        assert.equal(failure.failure?.status, 400)
+        assert.equal(
+          error.message,
+          claudeExtraUsageMessage(FAKE_CLAUDE_IDENTITY.email),
+        )
+        assert.doesNotMatch(error.message, /SHORT_SECRET|Third-party/)
+        assert.equal(error.cause, undefined)
+        return true
+      },
+    )
+    assert.equal(calls, 1, 'the rejected request is not retried')
+    const sent = JSON.parse(sentBody) as { tools?: { name: string }[] }
+    assert.deepEqual(
+      (sent.tools ?? []).map((tool) => tool.name),
+      ['dsh_mcp_search_tools'],
+      'the rejected request already carried the alias',
+    )
   } finally {
     globalThis.fetch = previous
   }

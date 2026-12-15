@@ -54,7 +54,9 @@ rewrites the message using the account's alias or label and
 `claude.ai/settings/usage`. No provider response text enters the message or
 cause. The code is outside the retryable set and the pool rethrows unknown
 codes, so the request is neither retried nor moved to another account. The
-request body and the `mcp_*` tool names are unchanged.
+request body and the `mcp_*` tool names are unchanged by this change; the later
+[tool-name alias note](../provider/2026-12-15-claude-mcp-tool-name-alias.md)
+aliases those names on the Claude wire.
 
 ## Alternatives considered
 
@@ -77,8 +79,9 @@ owns schedule, backoff, and teardown.
 unchanged catalog every two hours; comparing the picker signature avoids it.
 
 **Renaming or omitting the `mcp_*` tools on the Claude wire.** That restores the
-request by evading a provider billing classification and was declined; the
-extra-usage failure now names the account and remedy instead.
+request by evading a provider billing classification and was declined for this
+change; the owner later reversed that decision in the
+[tool-name alias note](../provider/2026-12-15-claude-mcp-tool-name-alias.md).
 
 ## What would prove the two-hour period wrong
 

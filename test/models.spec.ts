@@ -1020,7 +1020,7 @@ function claudeMessage(
   return { id: messageId, role, content, source: { kind: 'user' } }
 }
 
-test('claudeRequestBody sends the four mcp_ tool names unchanged', () => {
+test('claudeRequestBody sends the four mcp_ tool names under dsh_ aliases', () => {
   const names = [
     'mcp_search_tools',
     'mcp_describe_tool',
@@ -1041,14 +1041,22 @@ test('claudeRequestBody sends the four mcp_ tool names unchanged', () => {
     [],
     1024,
   )
+  // The pre-alias body is kept so the test proves the aliases change only
+  // the four tool names and nothing else in the request.
+  const legacyBody =
+    '{"model":"claude-opus-4-6","max_tokens":1024,"system":[{"type":"text","text":"You are Claude Code, Anthropic\'s official CLI for Claude.","cache_control":{"type":"ephemeral"}}],"messages":[],"tools":[{"name":"mcp_authenticate_server","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_describe_tool","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_execute_tool","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_search_tools","description":"host tool","input_schema":{"type":"object"}}],"stream":true}'
+  const expectedBody = legacyBody.replaceAll('"name":"mcp_', '"name":"dsh_mcp_')
+  assert.notEqual(expectedBody, legacyBody)
   assert.equal(
     JSON.stringify(body),
-    '{"model":"claude-opus-4-6","max_tokens":1024,"system":[{"type":"text","text":"You are Claude Code, Anthropic\'s official CLI for Claude.","cache_control":{"type":"ephemeral"}}],"messages":[],"tools":[{"name":"mcp_authenticate_server","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_describe_tool","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_execute_tool","description":"host tool","input_schema":{"type":"object"}},{"name":"mcp_search_tools","description":"host tool","input_schema":{"type":"object"}}],"stream":true}',
-    'the request body is byte-identical with the host tool names unchanged',
+    expectedBody,
+    'only the four sent tool names differ from the pre-alias body',
   )
+  const sent = (body.tools as { name: string }[]).map((tool) => tool.name)
+  assert.ok(sent.every((name) => !name.startsWith('mcp_')))
   assert.deepEqual(
-    (body.tools as { name: string }[]).map((tool) => tool.name).sort(),
-    [...names].sort(),
+    sent,
+    [...names].sort().map((name) => `dsh_${name}`),
   )
 })
 

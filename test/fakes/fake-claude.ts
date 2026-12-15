@@ -86,6 +86,12 @@ export interface FakeClaudeOptions {
    * supplies its own, so both account shapes run through this one fixture.
    */
   usage?: () => unknown
+  /**
+   * Custom Messages API response, receiving the parsed request body. A test
+   * uses it to answer with a tool call or another stream shape; absent streams
+   * the default text fixture.
+   */
+  apiResponse?: (body: Record<string, unknown>) => Response
 }
 
 const LOOPBACK_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/
@@ -290,6 +296,10 @@ export function installFakeClaude(
     }
 
     if (url === CLAUDE_API_URL && method === 'POST') {
+      if (options.apiResponse !== undefined)
+        return options.apiResponse(
+          JSON.parse(bodyText) as Record<string, unknown>,
+        )
       return new Response(anthropicSseBody(), {
         headers: { 'content-type': 'text/event-stream' },
       })

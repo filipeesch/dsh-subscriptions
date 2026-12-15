@@ -36,9 +36,13 @@ import {
   streamAnthropic,
   toAnthropicMessages,
   toAnthropicSystem,
+  toAnthropicToolAliases,
   toAnthropicTools,
 } from '../translate/anthropic.js'
-import type { PromptCacheTtl } from '../translate/anthropic.js'
+import type {
+  AnthropicToolAliases,
+  PromptCacheTtl,
+} from '../translate/anthropic.js'
 import {
   attachFailureAccount,
   CLAUDE_EXTRA_USAGE_REQUIRED,
@@ -1140,6 +1144,8 @@ const CLAUDE_MODALITIES: readonly ('text' | 'image')[] = ['text', 'image']
  * minutes to preserve their existing auxiliary-request behavior — the override
  * changes the TTL for ordinary turns only, never the auxiliary floor. A
  * five-minute mark can still read an entry a one-hour mark wrote.
+ * @param toolAliases - alias map for this request; absent builds one from
+ * `options.tools`.
  * @returns the JSON body to POST.
  */
 export function claudeRequestBody(
@@ -1149,12 +1155,16 @@ export function claudeRequestBody(
   thinking?: Record<string, unknown>,
   effort?: string,
   cacheTtl?: PromptCacheTtl,
+  toolAliases?: AnthropicToolAliases,
 ): Record<string, unknown> {
   // Auxiliary callers own this extension even when a host's GenerateOptions
   // omits or reserves `purpose`; ordinary turns retain the configured TTL.
   const purpose = options.purpose
   const ttl = purpose === undefined ? cacheTtl : undefined
-  const anthropicMessages = toAnthropicMessages(messages)
+  const aliases =
+    toolAliases ??
+    toAnthropicToolAliases((options.tools ?? []).map((tool) => tool.name))
+  const anthropicMessages = toAnthropicMessages(messages, aliases)
   markMessageCache(anthropicMessages, ttl)
   return {
     model: options.model,
@@ -1162,7 +1172,7 @@ export function claudeRequestBody(
     system: toAnthropicSystem(options.system, messages, ttl),
     messages: anthropicMessages,
     ...(options.tools !== undefined && options.tools.length > 0
-      ? { tools: toAnthropicTools(options.tools) }
+      ? { tools: toAnthropicTools(options.tools, aliases) }
       : {}),
     ...(thinking === undefined ? {} : { thinking }),
     ...(effort === undefined ? {} : { output_config: { effort } }),
@@ -1186,6 +1196,8 @@ export class ClaudeAdapter extends LlmAdapter {
   private catalogGeneration = 0
   /** Per-account invalidation counter; combined with {@link catalogGeneration}. */
   private readonly accountGenerations = new Map<string, number>()
+  /** Collision names already reported, so each distinct skip warns once. */
+  private readonly warnedToolAliasSkips = new Set<string>()
 
   constructor(private readonly options: ClaudeAdapterOptions) {
     super()
@@ -1615,11 +1627,24 @@ export class ClaudeAdapter extends LlmAdapter {
     )
     try {
       let session = await this.options.tokens.session(account)
+      // One map serves the tool list, the replayed history, and the stream
+      // restore; a 401 retry resends the same request and must keep it.
+      const aliases = toAnthropicToolAliases(
+        (options.tools ?? []).map((tool) => tool.name),
+      )
+      for (const name of aliases.skipped) {
+        if (this.warnedToolAliasSkips.has(name)) continue
+        this.warnedToolAliasSkips.add(name)
+        this.options.onWarn?.(
+          `claude tool alias skipped: ${name} stays unchanged because dsh_${name} is already a registered tool`,
+        )
+      }
       let response = await this.request(
         options,
         session,
         watchdog.signal,
         account,
+        aliases,
       )
       if (response.status === 401) {
         session = await this.options.tokens.session(account, true)
@@ -1628,6 +1653,7 @@ export class ClaudeAdapter extends LlmAdapter {
           session,
           watchdog.signal,
           account,
+          aliases,
         )
       }
       if (!response.ok) {
@@ -1644,9 +1670,13 @@ export class ClaudeAdapter extends LlmAdapter {
           EMPTY_RESPONSE_CODE,
         )
       }
-      yield* streamAnthropic(response.body, () => {
-        watchdog.pulse()
-      })
+      yield* streamAnthropic(
+        response.body,
+        () => {
+          watchdog.pulse()
+        },
+        aliases.reverse,
+      )
     } catch (error: unknown) {
       const failure = mapFetchFailure(
         'claude API',
@@ -1708,7 +1738,8 @@ export class ClaudeAdapter extends LlmAdapter {
     options: GenerateOptions,
     session: ClaudeSession,
     signal: AbortSignal,
-    account?: string,
+    account: string | undefined,
+    toolAliases: AnthropicToolAliases,
   ): Promise<Response> {
     const messages = await resolveImages(
       options.messages,
@@ -1756,6 +1787,7 @@ export class ClaudeAdapter extends LlmAdapter {
       thinking,
       effort,
       cacheTtl,
+      toolAliases,
     )
     const cliVersion =
       this.options.serveCliVersion?.() ?? CLAUDE_CLI_FALLBACK_VERSION
