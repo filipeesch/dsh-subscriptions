@@ -34,7 +34,7 @@ import {
   readBoundedJson,
   withTimeout,
 } from './common.js'
-import type { DiscoveredModel, FetchFn } from './common.js'
+import type { CatalogPersistence, DiscoveredModel, FetchFn } from './common.js'
 import type { OllamaModelSetting } from './ollama-settings.js'
 import { hostFetch } from '../http.js'
 import { resolveImages } from '../translate/resolved.js'
@@ -162,6 +162,8 @@ export interface OllamaAdapterOptions {
   resolveAttachments?: () => AttachmentStore | undefined
   streamIdleTimeoutMs?: number
   onWarn?: (message: string) => void
+  /** Durable store for the last discovered catalog across restarts. */
+  catalogStore?: CatalogPersistence
 }
 
 /** Map a native base URL to its OpenAI-compatible chat sibling. */
@@ -596,15 +598,52 @@ export function ollamaChatRequestBody(
 }
 
 export class OllamaAdapter extends LlmAdapter {
-  private readonly catalogCache = new ModelCatalogCache()
+  private readonly catalogCache: ModelCatalogCache
 
   constructor(private readonly options: OllamaAdapterOptions) {
     super()
+    this.catalogCache = new ModelCatalogCache(options.catalogStore)
   }
 
-  /** Drop the discovery snapshot so the next picker pass re-reads the endpoint. */
+  /**
+   * Let a background refresh replace the discovery snapshot after a settings
+   * or credential change; the last known catalog keeps serving until then.
+   */
   invalidateModels(): void {
-    this.catalogCache.invalidate()
+    this.catalogCache.supersede()
+  }
+
+  /** Whether a discovered catalog is already known (including a stored seed). */
+  async hasKnownCatalog(): Promise<boolean> {
+    try {
+      const connection = await this.options.connection()
+      if (connection === undefined) return false
+      await this.catalogCache.ready()
+      return this.catalogCache.lastKnown() !== undefined
+    } catch {
+      return false
+    }
+  }
+
+  /** Force one background discovery read for the refresher. */
+  async refreshCatalog(): Promise<readonly DiscoveredModel[]> {
+    if (this.options.discovery === false) return []
+    const connection = await this.options.connection()
+    if (connection === undefined) return []
+    try {
+      return await this.catalogCache.force(() =>
+        fetchOllamaModels({
+          baseURL: connection.baseURL,
+          apiKey: connection.apiKey,
+          fetchFn: this.options.fetchFn,
+          signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+        }),
+      )
+    } catch (error: unknown) {
+      if (isMissingOrInvalidCredential(error) || isUnauthorized(error))
+        return []
+      throw error
+    }
   }
 
   private rows(): OllamaCatalogRow[] {

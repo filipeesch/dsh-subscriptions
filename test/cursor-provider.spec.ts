@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { CursorAdapter } from '../src/providers/cursor/adapter.js'
+import { REQUEST_FAILURE_BACKOFF_MS } from '../src/providers/common.js'
 import { memoryCatalogStore, memoryTierStore } from './cursor-test-helpers.js'
 import type { CursorCatalogModel } from '../src/providers/cursor/catalog.js'
 import { PublishedContext } from '../src/providers/cursor/published-context.js'
@@ -473,21 +474,18 @@ test('a restart seeds the catalog from disk and a failed read keeps it', async (
     catalogPersistence: persistence,
     catalogTtlMs: 0,
   })
-  // A stale stored catalog answers at once; the refresh lands for a later read.
+  // A stale stored catalog answers at once; the explicit refresh lands for a
+  // later read.
   assert.deepEqual(
     (await refreshed.listModels('cursor')).map((model) => model.id),
     ['seed-model'],
     'the stale catalog answers before the live read completes',
   )
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 5))
-    const listed = await refreshed.listModels('cursor')
-    if (listed[0]?.id === 'live-model') break
-  }
+  await refreshed.refreshCatalog()
   assert.deepEqual(
     (await refreshed.listModels('cursor')).map((model) => model.id),
     ['live-model'],
-    'the background refresh replaces the stored catalog',
+    'the refresh replaces the stored catalog',
   )
   await writing
   assert.deepEqual(
@@ -556,18 +554,23 @@ test('a stale stored catalog is served while the refresh runs', async () => {
     prewarm: false,
     catalogPersistence: cursorCatalogStore(path),
   })
-  // The seeded catalog answers before the live read settles.
+  // The seeded catalog answers while the explicit refresh is pending.
   assert.deepEqual(
     (await adapter.listModels('cursor')).map((model) => model.id),
     ['seed-model'],
   )
+  const refreshing = adapter.refreshCatalog()
+  assert.deepEqual(
+    (await adapter.listModels('cursor')).map((model) => model.id),
+    ['seed-model'],
+    'the listing keeps serving the previous catalog during the refresh',
+  )
   release([{ id: 'live-model', displayName: 'Live' }])
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 5))
-    const listed = await adapter.listModels('cursor')
-    if (listed[0]?.id === 'live-model') return
-  }
-  assert.fail('the background refresh never replaced the stored catalog')
+  await refreshing
+  assert.deepEqual(
+    (await adapter.listModels('cursor')).map((model) => model.id),
+    ['live-model'],
+  )
 })
 
 test('a disabled source falls back to a manual value and then the default', async () => {
@@ -697,7 +700,9 @@ test('the manager catalog awaits the seed and falls back to the built-in list', 
   assert.deepEqual(await unconfigured.catalogSnapshot(), [])
 })
 
-test('a cold discovery failure serves the built-in list and retries later', async () => {
+test('a cold discovery failure serves the built-in list and retries later', async (t) => {
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
   let fail = true
   const { gateway } = gatewayOf([], CATALOG)
   gateway.listModels = async () => {
@@ -710,6 +715,13 @@ test('a cold discovery failure serves the built-in list and retries later', asyn
   const fallback = await adapter.listModels('cursor')
   assert.ok(fallback.some((model) => model.id === 'default'))
   fail = false
+  // The failed read is not retried before its backoff ends.
+  assert.ok(
+    (await adapter.listModels('cursor')).some(
+      (model) => model.id === 'default',
+    ),
+  )
+  now += REQUEST_FAILURE_BACKOFF_MS + 1
   assert.deepEqual(
     (await adapter.listModels('cursor')).map((model) => model.id),
     ['live-model'],
@@ -810,10 +822,7 @@ test('a withdrawn tier is forgotten on catalog change and cannot reappear withou
       parameters: [{ id: 'context', values: [{ value: '1m' }] }],
     },
   ]
-  await adapter.listModels('cursor')
-  // The picker refresh runs in the background once a catalog is known; its
-  // prune lands a tick later.
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await adapter.refreshCatalog()
   assert.equal(tier.acceptedTier('claude-sonnet-5-5'), undefined)
   // Reappearance does not make the old acceptance effective again.
   models = CATALOG
@@ -932,10 +941,7 @@ test('a metadata change re-announces the picker after the cache is installed', a
       ],
     },
   ]
-  await adapter.listModels('cursor')
-  for (let attempt = 0; attempt < 50 && applied.length < 2; attempt += 1) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 5))
-  }
+  await adapter.refreshCatalog()
   assert.equal(applied.length, 2)
   assert.equal(applied[1]?.[0]?.displayName, 'Second')
   assert.deepEqual(applied[1]?.[0]?.parameters?.[0]?.values, [

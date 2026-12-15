@@ -22,6 +22,9 @@ import type {
   DiscoveredModel,
 } from './common.js'
 
+/** Provider entries the shared models.json file may carry. */
+export type CatalogProvider = ProviderId | 'ollama-cloud'
+
 /**
  * Absolute path of the catalog store file.
  * @returns `dshHomePath('plugins', 'subscriptions', 'models.json')`.
@@ -34,12 +37,14 @@ export function modelsFilePath(): string {
  * The raw file shape: one unvalidated snapshot per provider (the default
  * account's), plus `accounts[provider][account]` for every other account.
  */
-type CatalogFile = Partial<Record<ProviderId, unknown>> & { accounts?: unknown }
+type CatalogFile = Partial<Record<CatalogProvider, unknown>> & {
+  accounts?: unknown
+}
 
 /** The per-account section of the file, or undefined when absent or malformed. */
 function accountSection(
   store: CatalogFile,
-  provider: ProviderId,
+  provider: CatalogProvider,
 ): Record<string, unknown> | undefined {
   const accounts = store.accounts
   if (
@@ -234,7 +239,7 @@ async function readCatalogFile(path: string): Promise<CatalogFile> {
  * @returns the persistence hooks for {@link ModelCatalogCache}.
  */
 export function catalogStore(
-  provider: ProviderId,
+  provider: CatalogProvider,
   path = modelsFilePath(),
 ): CatalogPersistence {
   return {
@@ -271,7 +276,7 @@ export function catalogStore(
  * @returns the persistence hooks for {@link ModelCatalogCache}.
  */
 export function accountCatalogStore(
-  provider: ProviderId,
+  provider: CatalogProvider,
   account: string,
   path = modelsFilePath(),
 ): CatalogPersistence {

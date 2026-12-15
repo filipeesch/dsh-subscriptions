@@ -24,7 +24,11 @@ import {
   ollamaChatBaseURL,
 } from '../src/providers/ollama.js'
 import type { OllamaModelSetting } from '../src/providers/ollama-settings.js'
-import type { FetchFn } from '../src/providers/common.js'
+import type {
+  CatalogPersistence,
+  CatalogSnapshot,
+  FetchFn,
+} from '../src/providers/common.js'
 import {
   OllamaWebFetchProvider,
   OllamaWebSearchProvider,
@@ -1091,4 +1095,61 @@ test('a user default outside a retracted vendor set falls back instead of riding
     ['low', 'high'],
   )
   assert.equal(resolved.reasoning?.defaultEffort, 'high')
+})
+
+test('stored discovery survives restart, refreshes, and a 401 resolves empty', async () => {
+  let stored: CatalogSnapshot | undefined
+  const store: CatalogPersistence = {
+    load: async () => stored,
+    save: async (snapshot) => {
+      stored = snapshot
+    },
+    clear: async () => {
+      stored = undefined
+    },
+  }
+  const online = fakeDiscovery(
+    { models: [{ model: 'glm-5.3' }] },
+    {
+      'glm-5.3': {
+        capabilities: ['tools', 'thinking', 'cloud'],
+        thinking: { values: ['low', 'high'], default: 'high' },
+      },
+    },
+  )
+  const make = (fetchFn: FetchFn): OllamaAdapter =>
+    new OllamaAdapter({
+      connection: async () => ({
+        apiKey: 'k',
+        baseURL: DEFAULT_OLLAMA_BASE_URL,
+      }),
+      catalog: () => CATALOG,
+      fetchFn,
+      catalogStore: store,
+    })
+  const first = make(online)
+  assert.equal(await first.hasKnownCatalog(), false)
+  const refreshed = await first.refreshCatalog()
+  assert.deepEqual(
+    refreshed.map((model) => model.id),
+    ['glm-5.3:cloud'],
+  )
+  assert.equal(await first.hasKnownCatalog(), true)
+  assert.deepEqual(
+    stored?.models.map((model) => model.id),
+    ['glm-5.3:cloud'],
+  )
+  const offline: FetchFn = () => Promise.reject(new Error('offline'))
+  const restarted = make(offline)
+  assert.equal(await restarted.hasKnownCatalog(), true)
+  assert.deepEqual(
+    (await restarted.listModels(OLLAMA_CLOUD_ROUTE)).map((model) => model.id),
+    ['deepseek-v4.1-flash:cloud', 'glm-5.3:cloud', 'glm-5.3-flash:cloud'],
+  )
+  const unauthorizedFetch = (() =>
+    Promise.resolve(
+      new Response(JSON.stringify({ error: 'denied' }), { status: 401 }),
+    )) as FetchFn
+  const unauthorized = make(unauthorizedFetch)
+  assert.deepEqual(await unauthorized.refreshCatalog(), [])
 })

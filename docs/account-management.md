@@ -139,3 +139,45 @@ Two limits matter:
 - Claude Code's credential store holds one account at a time. An account
   imported before identity was stored shows its token hash until its first
   refresh or the next import of that account.
+
+## Model catalog cache
+
+The model picker and model resolution read each provider's and each connected
+account's last known catalog immediately, whether or not it is stale, without
+starting or waiting for a network read. Only a provider or account with no known
+catalog waits, up to the existing ten-second discovery bound; a failed first
+read then lists the provider's built-in models and does not retry before the
+failure backoff (five seconds) ends.
+
+A background refresher reads every provider and connected account every two
+hours at a randomized offset. After a successful read the next one runs one
+period later. After a failed read the next attempt waits from one minute and
+doubles with jitter up to two hours, while the last known catalog keeps serving.
+A provider change, including a withdrawn model, reaches the picker after the
+next successful refresh, up to two hours later.
+
+Every connected account's catalog is stored in `models.json` and seeds its cache
+at start; signing out removes that entry. A stored catalog is never used for
+another account. Sign-in, a changed credential, a provider settings save, a
+Cursor key save, and a manual reload refresh only the affected provider or
+account in the background; the previous catalog keeps serving until the new one
+lands, and a refresh started before the change cannot publish its result. The
+picker is re-announced only when the set of model ids or names changed. Cursor
+and Ollama Cloud use the same period; Ollama Cloud's discovered enrichment is
+stored in `models.json` and still never extends the adopted model list. The
+fuller rationale and trade-offs live in the
+[catalog cache note](../.agents/notes/implemented/architecture/2026-12-15-cache-first-model-catalogs.md).
+
+## Claude extra-usage failure
+
+When Anthropic rejects a Claude request with HTTP 400 `invalid_request_error`
+saying that third-party apps draw from extra usage, the turn fails with code
+`CLAUDE_EXTRA_USAGE_REQUIRED` and a message the plugin composes itself. It names
+the account by its alias or, when no alias is saved, its label, and says to add
+extra usage at `claude.ai/settings/usage` or choose another account. The
+provider's response body stays omitted, and every other HTTP 400 keeps
+`HTTP_400` and its current message.
+
+The rejection is not retried and the request is not sent through another
+account. The plugin does not rename, omit, or rewrite the `mcp_*` tools to avoid
+it.

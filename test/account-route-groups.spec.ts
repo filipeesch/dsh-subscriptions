@@ -16,14 +16,29 @@ import {
   readAccountRouteId,
 } from '../src/providers/account-preferences.js'
 import { ProviderSettingsStore } from '../src/provider-settings.js'
+import { subscriptionError } from '../src/llm-error.js'
+import {
+  attachFailureAccount,
+  CLAUDE_EXTRA_USAGE_REQUIRED,
+  claudeExtraUsageMessage,
+} from '../src/providers/common.js'
 
 class Raw extends LlmAdapter {
   calls: string[] = []
   failAccount?: string
+  hangAccounts = new Set<string>()
+  lastKnown = new Map<
+    string,
+    readonly { provider: string; id: string; name: string }[]
+  >()
+  builtInModels: readonly { provider: string; id: string; name: string }[] = []
+  extraUsageAccounts = new Set<string>()
   override providerInfo(provider: string): LlmProviderInfo {
     return { id: provider, name: 'Claude' }
   }
   async listOwnModels(provider: string, account?: string) {
+    if (account !== undefined && this.hangAccounts.has(account))
+      return new Promise<never>(() => undefined)
     const models = [
       { provider, id: 'm1', name: 'M1' },
       { provider, id: 'm2', name: 'M2' },
@@ -41,6 +56,17 @@ class Raw extends LlmAdapter {
       context: { contextWindow: account === 'b' ? 200 : 100 },
     }
   }
+  async lastKnownOwnModels(provider: string, account: string) {
+    return this.lastKnown.get(account)?.map((model) => ({ ...model, provider }))
+  }
+  builtInOwnModels(provider: string) {
+    return this.builtInModels.map((model) => ({ ...model, provider }))
+  }
+  async refreshOwnModels(provider: string, account: string) {
+    return this.lastKnownOwnModels(provider, account).then(
+      (models) => models ?? [],
+    )
+  }
   clearAccountCatalog() {}
   // eslint-disable-next-line require-yield -- the throw is the whole body
   async *stream(): AsyncIterable<StreamChunk> {
@@ -53,6 +79,15 @@ class Raw extends LlmAdapter {
     this.calls.push(`stream:${account}:${options.model}`)
     if (this.failAccount === account)
       throw new LlmError('quota exhausted', 'RATE_LIMIT')
+    if (this.extraUsageAccounts.has(account)) {
+      const error = subscriptionError(
+        claudeExtraUsageMessage(),
+        CLAUDE_EXTRA_USAGE_REQUIRED,
+        { status: 400 },
+      )
+      attachFailureAccount(error, account)
+      throw error
+    }
     yield { type: 'text-delta', index: 0, text: 'ok' }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
@@ -81,6 +116,7 @@ interface Fixture {
 async function fixture(
   accounts: { key: string; label: string }[],
   defaultAccount: string | undefined = accounts[0]?.key,
+  discoveryTimeoutMs?: number,
 ): Promise<{ dir: string; fixture: Fixture }> {
   const dir = await mkdtemp(join(tmpdir(), 'account-groups-'))
   const settings = new ProviderSettingsStore(join(dir, 'settings.json'))
@@ -94,6 +130,7 @@ async function fixture(
     accounts: async () => current,
     defaultAccount: async () => fallback,
     pool: () => undefined,
+    ...(discoveryTimeoutMs === undefined ? {} : { discoveryTimeoutMs }),
   })
   return {
     dir,
@@ -543,6 +580,105 @@ test('an older successful refresh stands when the newer refresh fails', async ()
       adapter.routes(),
       ['claude', accountRouteId('claude', 'b')],
       'the last successful snapshot still serves titles and routes',
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a group lists its account last known catalog when the provider never answers', async () => {
+  const { dir, fixture: f } = await fixture(
+    [
+      { key: 'a', label: 'a@example.com' },
+      { key: 'b', label: 'b@example.com' },
+    ],
+    'a',
+    20,
+  )
+  try {
+    f.raw.hangAccounts.add('b')
+    f.raw.lastKnown.set('b', [
+      { provider: 'claude', id: 'stored-1', name: 'Stored 1' },
+      { provider: 'claude', id: 'stored-2', name: 'Stored 2' },
+      { provider: 'claude', id: 'stored-3', name: 'Stored 3' },
+    ])
+    await f.settings.set('claude', {
+      accounts: { b: { entryModels: ['stored-1', 'stored-3'] } },
+    })
+    const routeB = accountRouteId('claude', 'b')
+    assert.deepEqual(await f.adapter.refreshRoutes(), ['claude', routeB])
+    const listed = await f.adapter.listModels(routeB)
+    assert.deepEqual(
+      listed.map((model) => model.id),
+      ['stored-1', 'stored-3'],
+      'the stored catalog lists while the provider hangs and the selection filters it',
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a group with no known catalog lists built-in rows after the first read fails', async () => {
+  const { dir, fixture: f } = await fixture(
+    [
+      { key: 'a', label: 'a@example.com' },
+      { key: 'b', label: 'b@example.com' },
+    ],
+    'a',
+    20,
+  )
+  try {
+    f.raw.hangAccounts.add('b')
+    f.raw.builtInModels = [
+      { provider: 'claude', id: 'builtin-1', name: 'Builtin 1' },
+      { provider: 'claude', id: 'builtin-2', name: 'Builtin 2' },
+    ]
+    await f.settings.set('claude', {
+      accounts: { b: { entryModels: ['builtin-1'] } },
+    })
+    const routeB = accountRouteId('claude', 'b')
+    assert.deepEqual(await f.adapter.refreshRoutes(), ['claude', routeB])
+    const listed = await f.adapter.listModels(routeB)
+    assert.deepEqual(
+      listed.map((model) => model.id),
+      ['builtin-1'],
+      'the group appears with the built-in rows the saved selection allows',
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Claude extra-usage failures name the account alias or label behind the route', async () => {
+  const { dir, fixture: f } = await fixture([
+    { key: 'a', label: 'a@example.com' },
+    { key: 'b', label: 'b@example.com' },
+  ])
+  try {
+    await f.settings.set('claude', { accounts: { a: { alias: 'Work' } } })
+    f.raw.extraUsageAccounts.add('a')
+    f.raw.extraUsageAccounts.add('b')
+    await f.adapter.refreshRoutes()
+    await assert.rejects(
+      consume(f.adapter, options('claude', 'm1')),
+      (error: unknown) => {
+        assert.ok(error instanceof LlmError)
+        assert.equal(error.code, CLAUDE_EXTRA_USAGE_REQUIRED)
+        assert.match(error.message, /Work/)
+        assert.match(error.message, /claude\.ai\/settings\/usage/)
+        assert.doesNotMatch(error.message, /a@example\.com/)
+        return true
+      },
+    )
+    await assert.rejects(
+      consume(f.adapter, options(accountRouteId('claude', 'b'), 'm1')),
+      (error: unknown) => {
+        assert.ok(error instanceof LlmError)
+        assert.equal(error.code, CLAUDE_EXTRA_USAGE_REQUIRED)
+        assert.match(error.message, /b@example\.com/)
+        assert.match(error.message, /claude\.ai\/settings\/usage/)
+        return true
+      },
     )
   } finally {
     await rm(dir, { recursive: true, force: true })

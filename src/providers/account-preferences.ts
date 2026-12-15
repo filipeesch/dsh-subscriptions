@@ -12,9 +12,17 @@ import type {
   AccountPreferences,
 } from '../provider-settings.js'
 import type { AccountAwareAdapter } from './accounts.js'
-import { DISCOVERY_TIMEOUT_MS, withTimeout } from './common.js'
+import {
+  attachFailureAccount,
+  CLAUDE_EXTRA_USAGE_REQUIRED,
+  claudeExtraUsageMessage,
+  DISCOVERY_TIMEOUT_MS,
+  failureAccountOf,
+  withTimeout,
+} from './common.js'
 import type { PoolAdapter } from './pool.js'
 import { streamAccountWithReplay } from './replay.js'
+import { subscriptionError } from '../llm-error.js'
 
 /** Reserved namespace, recognized even when malformed or no longer enabled. */
 import {
@@ -115,24 +123,31 @@ export class AccountGroupsAdapter extends LlmAdapter {
       : undefined
   }
   private async models(account: string): Promise<readonly LlmModelInfo[]> {
-    const models = await withTimeout(
-      (signal) =>
-        this.options.adapter.listOwnModels(
-          this.options.provider,
-          account,
-          signal,
-        ),
-      this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS,
-    )
+    let models: readonly LlmModelInfo[] | undefined
+    try {
+      models = await withTimeout(
+        (signal) =>
+          this.options.adapter.listOwnModels(
+            this.options.provider,
+            account,
+            signal,
+          ),
+        this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS,
+      )
+    } catch {
+      models = undefined
+    }
     if (models !== undefined) return models
-    // Discovery timed out: the catalog this account listed last time beats
-    // "no models", which would fail the turn with "No eligible account".
-    return (
-      (await this.options.adapter.lastKnownOwnModels?.(
-        this.options.provider,
-        account,
-      )) ?? []
+    // Discovery timed out or failed: the catalog this account listed last
+    // time beats "no models", which would fail the turn with "No eligible
+    // account"; an account that never had one lists the provider's built-in
+    // rows instead of an empty group.
+    const known = await this.options.adapter.lastKnownOwnModels?.(
+      this.options.provider,
+      account,
     )
+    if (known !== undefined) return known
+    return this.options.adapter.builtInOwnModels?.(this.options.provider) ?? []
   }
   /**
    * Whether the account's route serves `model`. Account validation on the
@@ -150,7 +165,31 @@ export class AccountGroupsAdapter extends LlmAdapter {
       )) === true
     )
       return true
-    return (await this.models(account)).some((entry) => entry.id === model)
+    const listed = await this.models(account)
+    if (listed.some((entry) => entry.id === model)) return true
+    // A known catalog that does not list the model may predate it. The
+    // request path keeps its own bounded discovery instead of rejecting from
+    // a listing read, which never fetches a known catalog.
+    const known = await this.options.adapter.lastKnownOwnModels?.(
+      this.options.provider,
+      account,
+    )
+    if (known === undefined) return false
+    if (known.some((entry) => entry.id === model)) return true
+    if (this.options.adapter.refreshOwnModels === undefined) return false
+    try {
+      const fresh = await withTimeout(
+        () =>
+          this.options.adapter.refreshOwnModels!(
+            this.options.provider,
+            account,
+          ),
+        this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS,
+      )
+      return fresh?.some((entry) => entry.id === model) ?? false
+    } catch {
+      return false
+    }
   }
   private async requireAccount(
     account: string,
@@ -401,13 +440,20 @@ export class AccountGroupsAdapter extends LlmAdapter {
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const independent = parseAccountModelId(options.model)
     if (independent !== undefined) {
-      await this.requireAccount(independent.account, independent.model)
-      yield* streamAccountWithReplay(
-        this.options.adapter,
-        options,
+      const info = await this.requireAccount(
         independent.account,
         independent.model,
       )
+      try {
+        yield* streamAccountWithReplay(
+          this.options.adapter,
+          options,
+          independent.account,
+          independent.model,
+        )
+      } catch (error) {
+        throw this.rewriteExtraUsage(error, info.key, info.label)
+      }
       return
     }
     const routeInfo = await this.routeAccount(options.provider)
@@ -422,14 +468,54 @@ export class AccountGroupsAdapter extends LlmAdapter {
       yield* pool.stream(options)
       return
     }
-    await this.requireAccount(routeInfo.key, options.model)
-    yield* streamAccountWithReplay(
-      this.options.adapter,
-      options,
-      routeInfo.key,
-      options.model,
-    )
+    const accountInfo = await this.requireAccount(routeInfo.key, options.model)
+    try {
+      yield* streamAccountWithReplay(
+        this.options.adapter,
+        options,
+        routeInfo.key,
+        options.model,
+      )
+    } catch (error) {
+      throw this.rewriteExtraUsage(error, accountInfo.key, accountInfo.label)
+    }
   }
+  /**
+   * Rewrite the Claude extra-usage failure so the message names the account
+   * behind the route by its alias or label. Other failures pass through.
+   */
+  private rewriteExtraUsage(
+    error: unknown,
+    accountKey: string,
+    label: string,
+  ): unknown {
+    if (
+      !(error instanceof LlmError) ||
+      error.code !== CLAUDE_EXTRA_USAGE_REQUIRED
+    )
+      return error
+    const key = failureAccountOf(error) ?? accountKey
+    const alias = this.preference(key)?.alias
+    const name = alias || (key === accountKey ? label : key)
+    const rewritten = subscriptionError(
+      claudeExtraUsageMessage(name),
+      error.code,
+      {
+        ...(error.failure.status === undefined
+          ? {}
+          : { status: error.failure.status }),
+        ...(error.failure.providerRetryAfterMs === undefined
+          ? {}
+          : { providerRetryAfterMs: error.failure.providerRetryAfterMs }),
+        ...(error.failure.requestId === undefined
+          ? {}
+          : { requestId: error.failure.requestId }),
+      },
+    )
+    attachFailureAccount(rewritten, key)
+    return rewritten
+  }
+
   private unavailable(route: string, model: string): LlmError {
     return new LlmError(
       `Account route unavailable: ${route}/${model}`,

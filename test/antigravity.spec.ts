@@ -869,10 +869,16 @@ test('Antigravity catalogs stay account-scoped and invalidate after account chan
   adapter.clearAccountCatalog('bob')
   assert.deepEqual(
     (await adapter.listModels('antigravity')).map((model) => model.id),
+    ['alice', 'bob'],
+    'the previous catalog keeps serving until the background refresh lands',
+  )
+  await adapter.refreshOwnModels('antigravity', 'bob')
+  assert.deepEqual(
+    (await adapter.listModels('antigravity')).map((model) => model.id),
     ['alice', 'bob-new'],
   )
   accounts.delete('alice')
-  adapter.clearAccountCatalog('alice')
+  adapter.clearAccountCatalog('alice', { remove: true })
   assert.deepEqual(
     (await adapter.listModels('antigravity')).map((model) => model.id),
     ['bob-new'],
@@ -1632,4 +1638,71 @@ test('Antigravity OAuth selects defaults or one complete override source without
     if (clientSecret === undefined) delete process.env.ANTIGRAVITY_CLIENT_SECRET
     else process.env.ANTIGRAVITY_CLIENT_SECRET = clientSecret
   }
+})
+
+test('Antigravity persists a second account catalog, keeps accounts apart, and removes it on sign-out', async () => {
+  const { tokens } = accountTokens()
+  const stores = new Map<string, { snapshot: CatalogSnapshot | undefined }>()
+  const storeFor = (account: string) => {
+    const entry = stores.get(account) ?? { snapshot: undefined }
+    stores.set(account, entry)
+    return {
+      load: async () => entry.snapshot,
+      save: async (snapshot: CatalogSnapshot) => {
+        entry.snapshot = snapshot
+      },
+      clear: async () => {
+        entry.snapshot = undefined
+      },
+    }
+  }
+  const fetchFn: FetchFn = async (_input, init) => {
+    const token = new Headers(init?.headers).get('authorization')!.slice(7)
+    return Response.json({
+      models: {
+        [token]: { displayName: token, maxTokens: 100 },
+      },
+    })
+  }
+  const make = (fetch: FetchFn) =>
+    new AntigravityAdapter({
+      tokens,
+      models: [{ id: 'antigravity-builtin', name: 'Antigravity Builtin' }],
+      discovery: true,
+      streamIdleTimeoutMs: 1000,
+      runtime,
+      catalogStore: {
+        load: async () => undefined,
+        save: async () => {},
+        clear: async () => {},
+      },
+      accountCatalogStore: storeFor,
+      fetchFn: fetch,
+    })
+  const live = make(fetchFn)
+  assert.deepEqual(
+    (await live.listOwnModels('antigravity', 'bob')).map((model) => model.id),
+    ['bob'],
+  )
+  assert.deepEqual(
+    stores.get('bob')?.snapshot?.models.map((model) => model.id),
+    ['bob'],
+  )
+  const restarted = make((() =>
+    Promise.reject(new Error('offline'))) as FetchFn)
+  assert.deepEqual(
+    (await restarted.listOwnModels('antigravity', 'bob')).map(
+      (model) => model.id,
+    ),
+    ['bob'],
+  )
+  assert.deepEqual(
+    (await restarted.listOwnModels('antigravity', 'alice')).map(
+      (model) => model.id,
+    ),
+    ['antigravity-builtin'],
+  )
+  restarted.clearAccountCatalog('bob', { remove: true })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(stores.get('bob')?.snapshot, undefined)
 })

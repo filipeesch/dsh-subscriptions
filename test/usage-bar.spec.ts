@@ -307,8 +307,12 @@ test('every signed-in usage account shows up in the bar', async (t) => {
     true,
   )
   assert.equal(
-    seen.some((call) => call.url.includes('githubcopilot.com')),
+    seen.some(
+      (call) =>
+        call.url.includes('githubcopilot.com') && !call.url.includes('/models'),
+    ),
     false,
+    'background catalog discovery is not a usage call',
   )
 })
 

@@ -55,9 +55,11 @@ import {
   mapFetchFailure,
   mergeReasoning,
   ModelCatalogCache,
+  catalogFence,
   discoverAcrossAccounts,
   discoverOrRetryAuth,
   isDiscoveryAborted,
+  isDiscoveryAuthFailure,
   isMissingOrInvalidCredential,
   parseProviderJson,
   oauthEndpointError,
@@ -741,6 +743,10 @@ export interface CopilotAdapterOptions {
   resolveAttachments?: () => AttachmentStore | undefined
   /** Durable catalog store seeding capability metadata across restarts. */
   catalogStore?: CatalogPersistence
+  /** Durable per-account catalog store for non-default accounts. */
+  accountCatalogStore?: (account: string) => CatalogPersistence
+  /** Per-account catalog bound for discovery reads (defaults to {@link DISCOVERY_TIMEOUT_MS}). */
+  discoveryTimeoutMs?: number
   /** How long this route may hold a turn open waiting for a rate-limit window; defaults to waiting on, six-hour ceiling. */
   rateLimit?: RateLimitWait
   /**
@@ -766,6 +772,12 @@ export class CopilotAdapter extends LlmAdapter {
   private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
   /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
   private catalogOwner: string | undefined
+  /** Invalidation fences for the per-account stores: a held clear cannot reseed. */
+  private readonly fence = catalogFence()
+  /** Bumped on a full invalidation, so a stale refresh cannot touch a newer login. */
+  private catalogGeneration = 0
+  /** Per-account invalidation counter; combined with {@link catalogGeneration}. */
+  private readonly accountGenerations = new Map<string, number>()
   /**
    * [2026-08-23]-[a reasoning model continuing a tool chain must get its
    * reasoning back or it restarts from scratch every tool round trip; the
@@ -791,6 +803,36 @@ export class CopilotAdapter extends LlmAdapter {
     this.catalog = new ModelCatalogCache(options.catalogStore)
   }
 
+  /** A token that changes when the account's catalog is invalidated. */
+  private epochOf(account: string): number {
+    return (
+      this.catalogGeneration * 1_000_003 +
+      (this.accountGenerations.get(account) ?? 0)
+    )
+  }
+
+  private requestDiscoveryMs(): number {
+    return this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS
+  }
+
+  private refreshCatalog(
+    account: string,
+    catalog: ModelCatalogCache,
+    epoch: number,
+  ): () => Promise<DiscoveredModel[]> {
+    const signal = AbortSignal.timeout(this.requestDiscoveryMs())
+    return () =>
+      discoverOrRetryAuth(
+        (force) => this.options.tokens.session(account, force),
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
+        () => this.fetchCatalog(account, signal),
+      )
+  }
+
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
   private async fetchCatalog(
     account?: string,
@@ -803,21 +845,92 @@ export class CopilotAdapter extends LlmAdapter {
     )
   }
 
-  /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
-    if (account === undefined) this.accountCatalogs.clear()
-    else this.accountCatalogs.delete(account)
+  /**
+   * Invalidate cached catalogs after a credential change, login, settings
+   * change, or reload. By default the last known snapshot keeps serving until
+   * the background refresh replaces it; `remove` drops the snapshot and
+   * stored entry for sign-out. Both paths keep the epoch and fence guards.
+   */
+  clearAccountCatalog(account?: string, options?: { remove?: boolean }): void {
+    const remove = options?.remove === true
+    if (account === undefined) {
+      if (remove) {
+        for (const cache of this.accountCatalogs.values()) cache.invalidate()
+        this.accountCatalogs.clear()
+      } else {
+        for (const cache of this.accountCatalogs.values()) cache.supersede()
+      }
+      this.catalogGeneration += 1
+      this.fence.fenceAll()
+    } else {
+      const cache = this.accountCatalogs.get(account)
+      if (remove) {
+        cache?.invalidate()
+        this.accountCatalogs.delete(account)
+      } else {
+        cache?.supersede()
+      }
+      this.accountGenerations.set(account, this.epochOf(account) + 1)
+      this.fence.fence(account)
+    }
     if (
       account === undefined ||
       this.catalogOwner === account ||
       this.catalogOwner === undefined
     ) {
       this.catalogOwner = undefined
-      this.catalog.invalidate()
+      if (remove) this.catalog.invalidate()
+      else this.catalog.supersede()
     }
   }
 
-  /** Persisted cache for the default account; a throwaway cache for any other. */
+  /** The last catalog this account listed, without any network. */
+  async lastKnownOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[] | undefined> {
+    if (
+      !this.options.discovery ||
+      !(await this.options.tokens.hasSession(account))
+    )
+      return undefined
+    const catalog = await this.catalogFor(account)
+    await catalog.ready()
+    const known = catalog.lastKnown()
+    return known === undefined ? undefined : this.listed(provider, known)
+  }
+
+  /** Built-in rows for an account whose catalog has not been discovered. */
+  builtInOwnModels(provider: string): readonly LlmModelInfo[] {
+    return this.staticModels(provider)
+  }
+
+  /** Force one background catalog read for the account. */
+  async refreshOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[]> {
+    if (!(await this.options.tokens.hasSession(account))) return []
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
+    try {
+      const models = await catalog.force(
+        this.refreshCatalog(account, catalog, epoch),
+      )
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
+      return this.listed(provider, models)
+    } catch (error: unknown) {
+      if (isMissingOrInvalidCredential(error) || isDiscoveryAuthFailure(error))
+        return []
+      this.options.onWarn?.(
+        `copilot model discovery failed; keeping the last known catalog (${errorChain(error)})`,
+      )
+      throw error
+    }
+  }
+
+  /** Persisted cache for the default account; its own persisted cache for any other. */
   private async catalogFor(account?: string): Promise<ModelCatalogCache> {
     const defaultKey = await this.options.tokens.defaultAccount()
     const key = account ?? defaultKey
@@ -830,10 +943,31 @@ export class CopilotAdapter extends LlmAdapter {
     }
     let cache = this.accountCatalogs.get(key)
     if (cache === undefined) {
-      cache = new ModelCatalogCache()
+      cache = new ModelCatalogCache(
+        this.options.accountCatalogStore?.(key),
+        undefined,
+        { seedFromDisk: this.fence.seeds(key) },
+      )
       this.accountCatalogs.set(key, cache)
     }
     return cache
+  }
+
+  private listed(
+    provider: string,
+    discovered: readonly DiscoveredModel[],
+  ): LlmModelInfo[] {
+    return discovered.map((model) => ({
+      provider,
+      id: model.id,
+      name: model.name,
+      ...(model.description === undefined
+        ? {}
+        : { description: model.description }),
+      ...(model.inputModalities === undefined
+        ? {}
+        : { inputModalities: model.inputModalities }),
+    }))
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -895,26 +1029,22 @@ export class CopilotAdapter extends LlmAdapter {
     }
     if (!this.options.discovery) return this.staticModels(provider)
     const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
     try {
       // The fetcher runs only on a cache miss, and resolves the session
       // through the refresh-aware path so an expired access token renews here
       // instead of failing discovery into the static fallback.
       const discovered = await discoverOrRetryAuth(
         (force) => this.options.tokens.session(account, force),
-        catalog,
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
         () => catalog.get(() => this.fetchCatalog(account, signal)),
       )
-      return discovered.map((model) => ({
-        provider,
-        id: model.id,
-        name: model.name,
-        ...(model.description === undefined
-          ? {}
-          : { description: model.description }),
-        ...(model.inputModalities === undefined
-          ? {}
-          : { inputModalities: model.inputModalities }),
-      }))
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
+      return this.listed(provider, discovered)
     } catch (error: unknown) {
       if (isDiscoveryAborted(error, signal)) throw error
       // A permanent refresh failure deletes the stored session: the provider

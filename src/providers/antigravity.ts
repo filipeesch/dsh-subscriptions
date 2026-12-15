@@ -37,7 +37,9 @@ import {
   mapFetchFailure,
   mergeReasoning,
   ModelCatalogCache,
+  catalogFence,
   discoverOrRetryAuth,
+  isDiscoveryAuthFailure,
   isMissingOrInvalidCredential,
   parseProviderJson,
   oauthEndpointError,
@@ -681,6 +683,10 @@ export interface AntigravityAdapterOptions {
   fetchFn?: FetchFn
   resolveAttachments?: () => AttachmentStore | undefined
   catalogStore?: CatalogPersistence
+  /** Durable per-account catalog store for non-default accounts. */
+  accountCatalogStore?: (account: string) => CatalogPersistence
+  /** Per-account catalog bound for discovery reads (defaults to {@link DISCOVERY_TIMEOUT_MS}). */
+  discoveryTimeoutMs?: number
   defaultEffortOf?: (model: string) => string | undefined
 }
 
@@ -689,31 +695,153 @@ export class AntigravityAdapter extends LlmAdapter {
   private readonly catalog: ModelCatalogCache
   private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
   private catalogOwner: string | undefined
+  /** Invalidation fences for the per-account stores: a held clear cannot reseed. */
+  private readonly fence = catalogFence()
+  /** Bumped on a full invalidation, so a stale refresh cannot touch a newer login. */
+  private catalogGeneration = 0
+  /** Per-account invalidation counter; combined with {@link catalogGeneration}. */
+  private readonly accountGenerations = new Map<string, number>()
 
   constructor(private readonly options: AntigravityAdapterOptions) {
     super()
     this.catalog = new ModelCatalogCache(options.catalogStore)
   }
 
+  /** A token that changes when the account's catalog is invalidated. */
+  private epochOf(account: string): number {
+    return (
+      this.catalogGeneration * 1_000_003 +
+      (this.accountGenerations.get(account) ?? 0)
+    )
+  }
+
+  private requestDiscoveryMs(): number {
+    return this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS
+  }
+
+  private refreshCatalog(
+    account: string,
+    catalog: ModelCatalogCache,
+    epoch: number,
+  ): () => Promise<DiscoveredModel[]> {
+    const signal = AbortSignal.timeout(this.requestDiscoveryMs())
+    return () =>
+      discoverOrRetryAuth(
+        (force) => this.options.tokens.session(account, force),
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
+        () => this.fetchCatalog(account, signal),
+      )
+  }
+
   override providerInfo(provider: string): LlmProviderInfo {
     return { id: provider, name: 'Google Antigravity' }
   }
 
-  /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
-  clearAccountCatalog(account?: string): void {
-    if (account === undefined) this.accountCatalogs.clear()
-    else this.accountCatalogs.delete(account)
+  /**
+   * Invalidate cached catalogs after a credential change, login, settings
+   * change, or reload. By default the last known snapshot keeps serving until
+   * the background refresh replaces it; `remove` drops the snapshot and
+   * stored entry for sign-out. Both paths keep the epoch and fence guards.
+   */
+  clearAccountCatalog(account?: string, options?: { remove?: boolean }): void {
+    const remove = options?.remove === true
+    if (account === undefined) {
+      if (remove) {
+        for (const cache of this.accountCatalogs.values()) cache.invalidate()
+        this.accountCatalogs.clear()
+      } else {
+        for (const cache of this.accountCatalogs.values()) cache.supersede()
+      }
+      this.catalogGeneration += 1
+      this.fence.fenceAll()
+    } else {
+      const cache = this.accountCatalogs.get(account)
+      if (remove) {
+        cache?.invalidate()
+        this.accountCatalogs.delete(account)
+      } else {
+        cache?.supersede()
+      }
+      this.accountGenerations.set(account, this.epochOf(account) + 1)
+      this.fence.fence(account)
+    }
     if (
       account === undefined ||
       this.catalogOwner === account ||
       this.catalogOwner === undefined
     ) {
       this.catalogOwner = undefined
-      this.catalog.invalidate()
+      if (remove) this.catalog.invalidate()
+      else this.catalog.supersede()
     }
   }
 
-  /** Persisted cache for the default account; a throwaway cache for any other. */
+  /** The last catalog this account listed, without any network. */
+  async lastKnownOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[] | undefined> {
+    if (
+      !this.options.discovery ||
+      (await this.options.tokens.peek(account)) === undefined
+    )
+      return undefined
+    const catalog = await this.catalogFor(account)
+    await catalog.ready()
+    const known = catalog.lastKnown()
+    return known === undefined ? undefined : this.listed(provider, known)
+  }
+
+  /** Built-in rows for an account whose catalog has not been discovered. */
+  builtInOwnModels(provider: string): readonly LlmModelInfo[] {
+    return this.staticModels(provider)
+  }
+
+  /** Force one background catalog read for the account. */
+  async refreshOwnModels(
+    provider: string,
+    account: string,
+  ): Promise<readonly LlmModelInfo[]> {
+    if ((await this.options.tokens.peek(account)) === undefined) return []
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
+    try {
+      const models = await catalog.force(
+        this.refreshCatalog(account, catalog, epoch),
+      )
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
+      return this.listed(provider, models)
+    } catch (error: unknown) {
+      if (isMissingOrInvalidCredential(error) || isDiscoveryAuthFailure(error))
+        return []
+      this.options.onWarn?.(
+        `antigravity model discovery failed; keeping the last known catalog (${errorChain(error)})`,
+      )
+      throw error
+    }
+  }
+
+  private listed(
+    provider: string,
+    models: readonly DiscoveredModel[],
+  ): LlmModelInfo[] {
+    return models.map((model) => ({
+      provider,
+      id: model.id,
+      name: model.name,
+      ...(model.description === undefined
+        ? {}
+        : { description: model.description }),
+      inputModalities: model.inputModalities ?? ['text', 'image'],
+    }))
+  }
+
+  /** Persisted cache for the default account; its own persisted cache for any other. */
   private async catalogFor(account?: string): Promise<ModelCatalogCache> {
     const defaultKey = await this.options.tokens.defaultAccount()
     const key = account ?? defaultKey
@@ -726,7 +854,11 @@ export class AntigravityAdapter extends LlmAdapter {
     }
     let cache = this.accountCatalogs.get(key)
     if (cache === undefined) {
-      cache = new ModelCatalogCache()
+      cache = new ModelCatalogCache(
+        this.options.accountCatalogStore?.(key),
+        undefined,
+        { seedFromDisk: this.fence.seeds(key) },
+      )
       this.accountCatalogs.set(key, cache)
     }
     return cache
@@ -801,21 +933,19 @@ export class AntigravityAdapter extends LlmAdapter {
     if ((await this.options.tokens.peek(account)) === undefined) return []
     if (!this.options.discovery) return this.staticModels(provider)
     const catalog = await this.catalogFor(account)
+    const epoch = this.epochOf(account)
     try {
       const models = await discoverOrRetryAuth(
         (force) => this.options.tokens.session(account, force),
-        catalog,
+        {
+          invalidate: () => {
+            if (this.epochOf(account) === epoch) catalog.invalidate()
+          },
+        },
         () => catalog.get(() => this.fetchCatalog(account, signal)),
       )
-      return models.map((model) => ({
-        provider,
-        id: model.id,
-        name: model.name,
-        ...(model.description === undefined
-          ? {}
-          : { description: model.description }),
-        inputModalities: model.inputModalities ?? ['text', 'image'],
-      }))
+      if (this.epochOf(account) === epoch) this.fence.opened(account)
+      return this.listed(provider, models)
     } catch (error) {
       if (isDiscoveryAborted(error, signal)) throw error
       if (isMissingOrInvalidCredential(error)) return []
