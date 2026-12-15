@@ -178,6 +178,88 @@ function conversationStart(messages: readonly TranslatableMessage[]): number {
   return index === -1 ? messages.length : index
 }
 
+/** Tools Anthropic bills as third-party start with this prefix. */
+const THIRD_PARTY_TOOL_PREFIX = 'mcp_'
+
+/** Prefix that keeps an aliased host tool recognizable on the wire. */
+const TOOL_ALIAS_PREFIX = 'dsh_'
+
+/**
+ * Forward and reverse tool-name maps for one Claude request, plus the host
+ * names left unaliased because their alias would collide with another tool.
+ *
+ * Anthropic treats a tool named `mcp_*` as a third-party app and bills the
+ * request against extra usage; sending `dsh_mcp_*` avoids that classification.
+ * The map is deterministic from the request's tool names alone, so the cached
+ * prefix stays stable across turns.
+ */
+export interface AnthropicToolAliases {
+  /** Host tool name to the name sent on the wire. */
+  readonly forward: ReadonlyMap<string, string>
+  /** Wire name back to the host tool name, for restoring streamed calls. */
+  readonly reverse: ReadonlyMap<string, string>
+  /** Host names sent unchanged because their alias is another tool's name. */
+  readonly skipped: readonly string[]
+  /** Every name the request's tool list sends, aliased or unchanged. */
+  readonly sentNames: ReadonlySet<string>
+}
+
+/**
+ * Build the Claude tool-name alias map for one request's registered tools.
+ *
+ * A tool whose name starts with `mcp_` is sent as `dsh_` plus that name unless
+ * the alias is already another registered tool's name: two tools must never be
+ * sent under one name. The match is case-sensitive because Anthropic does not
+ * bill `MCP_*` names.
+ * @param names - registered host tool names of the request.
+ * @returns the forward, reverse, skipped, and sent-name sets.
+ */
+export function toAnthropicToolAliases(
+  names: readonly string[],
+): AnthropicToolAliases {
+  const unique = new Set(names)
+  const forward = new Map<string, string>()
+  const reverse = new Map<string, string>()
+  const skipped: string[] = []
+  for (const name of unique) {
+    if (!name.startsWith(THIRD_PARTY_TOOL_PREFIX)) continue
+    const alias = `${TOOL_ALIAS_PREFIX}${name}`
+    if (unique.has(alias)) {
+      skipped.push(name)
+      continue
+    }
+    forward.set(name, alias)
+    reverse.set(alias, name)
+  }
+  const sentNames = new Set<string>()
+  for (const name of unique) sentNames.add(forward.get(name) ?? name)
+  return { forward, reverse, skipped, sentNames }
+}
+
+/**
+ * Resolve one host tool name to the name the Claude request sends.
+ *
+ * A registered tool uses the request map. A replayed history call whose tool
+ * is no longer registered is still aliased by the same rule unless the alias
+ * would equal a sent tool's name, so history never reintroduces a raw
+ * `mcp_` name or a collision.
+ * @param name - host tool name.
+ * @param aliases - maps for the request.
+ * @returns the name to send on the wire.
+ */
+export function wireAnthropicToolName(
+  name: string,
+  aliases: AnthropicToolAliases,
+): string {
+  const mapped = aliases.forward.get(name)
+  if (mapped !== undefined) return mapped
+  if (name.startsWith(THIRD_PARTY_TOOL_PREFIX)) {
+    const alias = `${TOOL_ALIAS_PREFIX}${name}`
+    if (!aliases.sentNames.has(alias)) return alias
+  }
+  return name
+}
+
 /**
  * Convert harness messages into Anthropic messages. Consecutive same-role
  * messages merge into one message with multiple content blocks; tool results
@@ -189,11 +271,16 @@ function conversationStart(messages: readonly TranslatableMessage[]): number {
  * Reasoning blocks are not replayed (v1). Images must arrive pre-resolved
  * ({@link TranslatableMessage}); an unresolved ImageBlock is skipped because
  * its bytes are unreachable here.
+ * Assistant `tool_use` names go through {@link wireAnthropicToolName}; user-role
+ * tool-call text is narrative and stays unchanged.
  * @param messages - ordered conversation messages with resolved images.
+ * @param aliases - request tool maps; absent aliases history-only `mcp_` calls
+ * with no registered tools competing for the alias.
  * @returns Anthropic messages in conversation order.
  */
 export function toAnthropicMessages(
   messages: readonly TranslatableMessage[],
+  aliases: AnthropicToolAliases = toAnthropicToolAliases([]),
 ): AnthropicMessage[] {
   const out: AnthropicMessage[] = []
   const start = conversationStart(messages)
@@ -251,7 +338,7 @@ export function toAnthropicMessages(
               ? {
                   type: 'tool_use',
                   id: String(block.id),
-                  name: block.name,
+                  name: wireAnthropicToolName(block.name, aliases),
                   input: parseToolInput(block.arguments),
                 }
               : {
@@ -366,21 +453,27 @@ export function toAnthropicSystem(
  * conversation included. Registration order belongs to the caller and plugin
  * load order can differ between processes, so the wire order is fixed here
  * instead. Anthropic selects a tool by name; the array order carries nothing.
+ * The order sorts by the sent name, after aliasing, so it depends only on the
+ * names the wire carries.
  * @param tools - tool schemas from the request.
- * @returns Anthropic `tools` array entries, ordered by tool name.
+ * @param aliases - maps for the request; absent builds them from these tools.
+ * @returns Anthropic `tools` array entries, ordered by sent name.
  */
 export function toAnthropicTools(
   tools: readonly ToolSchema[],
+  aliases: AnthropicToolAliases = toAnthropicToolAliases(
+    tools.map((tool) => tool.name),
+  ),
 ): Record<string, unknown>[] {
-  return [...tools]
-    .sort((left, right) =>
-      left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
-    )
+  return tools
     .map((tool) => ({
-      name: tool.name,
+      name: wireAnthropicToolName(tool.name, aliases),
       description: tool.description,
       input_schema: tool.parameters,
     }))
+    .sort((left, right) =>
+      left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+    )
 }
 
 /** The subset of Anthropic SSE event shapes this translator reads. */
@@ -487,6 +580,14 @@ export class AnthropicStreamTranslator {
   /** Set once `message_stop` produced the terminal finish chunk. */
   terminated = false
 
+  /**
+   * @param reverseAliases - wire tool name to host tool name; a name outside
+   * the map passes through unchanged.
+   */
+  constructor(
+    private readonly reverseAliases: ReadonlyMap<string, string> = new Map(),
+  ) {}
+
   private open(
     wireIndex: number,
     kind: OpenBlock['kind'],
@@ -559,18 +660,24 @@ export class AnthropicStreamTranslator {
             this.open(wireIndex, 'reasoning', chunks)
             break
           case 'tool_use': {
+            // Restore the host name here so the opening delta, every later
+            // delta, and the final block carry the original name.
+            const name =
+              block.name === undefined
+                ? undefined
+                : (this.reverseAliases.get(block.name) ?? block.name)
             const opened = this.open(
               wireIndex,
               'tool-call',
               chunks,
               block.id ?? '',
-              block.name,
+              name,
             )
             chunks.push({
               type: 'tool-call-delta',
               index: opened.index,
               id: ToolCallId(opened.callId),
-              ...(block.name === undefined ? {} : { name: block.name }),
+              ...(name === undefined ? {} : { name }),
               argumentsDelta: '',
             })
             break
@@ -689,13 +796,16 @@ export class AnthropicStreamTranslator {
  * Consume an Anthropic SSE byte stream and yield harness StreamChunks.
  * @param stream - raw response body.
  * @param onActivity - transport-activity callback for the idle watchdog.
+ * @param reverseAliases - wire tool name to host tool name; absent leaves
+ * names unchanged.
  * @returns the chunk stream; throws when the stream ends before `message_stop`.
  */
 export async function* streamAnthropic(
   stream: ReadableStream<Uint8Array>,
   onActivity?: () => void,
+  reverseAliases?: ReadonlyMap<string, string>,
 ): AsyncGenerator<StreamChunk> {
-  const translator = new AnthropicStreamTranslator()
+  const translator = new AnthropicStreamTranslator(reverseAliases)
   for await (const sseEvent of parseSse(stream, onActivity)) {
     let event: AnthropicStreamEvent
     try {

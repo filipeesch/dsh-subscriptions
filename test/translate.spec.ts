@@ -40,7 +40,9 @@ import {
   markMessageCache,
   toAnthropicMessages,
   toAnthropicSystem,
+  toAnthropicToolAliases,
   toAnthropicTools,
+  wireAnthropicToolName,
 } from '../src/translate/anthropic.js'
 import type {
   AnthropicMessage,
@@ -1410,12 +1412,85 @@ test('markMessageCache marks a tool_result block when the turn ends on one', () 
   assert.deepEqual(content[1].cache_control, { type: 'ephemeral' })
 })
 
+test('toAnthropicToolAliases aliases mcp_ names and leaves other names alone', () => {
+  const aliases = toAnthropicToolAliases([
+    'mcp_search_tools',
+    'mcp_describe_tool',
+    'mcp_execute_tool',
+    'mcp_authenticate_server',
+    'mcp__x',
+    'mcp_',
+    'bash',
+    'MCP_x',
+  ])
+  assert.deepEqual([...aliases.forward.entries()].sort(), [
+    ['mcp_', 'dsh_mcp_'],
+    ['mcp__x', 'dsh_mcp__x'],
+    ['mcp_authenticate_server', 'dsh_mcp_authenticate_server'],
+    ['mcp_describe_tool', 'dsh_mcp_describe_tool'],
+    ['mcp_execute_tool', 'dsh_mcp_execute_tool'],
+    ['mcp_search_tools', 'dsh_mcp_search_tools'],
+  ])
+  assert.deepEqual([...aliases.reverse.entries()].sort(), [
+    ['dsh_mcp_', 'mcp_'],
+    ['dsh_mcp__x', 'mcp__x'],
+    ['dsh_mcp_authenticate_server', 'mcp_authenticate_server'],
+    ['dsh_mcp_describe_tool', 'mcp_describe_tool'],
+    ['dsh_mcp_execute_tool', 'mcp_execute_tool'],
+    ['dsh_mcp_search_tools', 'mcp_search_tools'],
+  ])
+  assert.equal(wireAnthropicToolName('bash', aliases), 'bash')
+  assert.equal(wireAnthropicToolName('MCP_x', aliases), 'MCP_x')
+  assert.deepEqual(aliases.skipped, [])
+})
+
+test('toAnthropicToolAliases skips an mcp_ tool whose alias is already registered', () => {
+  const aliases = toAnthropicToolAliases(['mcp_x', 'dsh_mcp_x'])
+  assert.equal(aliases.forward.has('mcp_x'), false)
+  assert.equal(aliases.reverse.size, 0)
+  assert.deepEqual(aliases.skipped, ['mcp_x'])
+  assert.deepEqual([...aliases.sentNames].sort(), ['dsh_mcp_x', 'mcp_x'])
+  assert.equal(wireAnthropicToolName('mcp_x', aliases), 'mcp_x')
+  assert.equal(wireAnthropicToolName('dsh_mcp_x', aliases), 'dsh_mcp_x')
+})
+
 test('toAnthropicTools maps to input_schema tools', () => {
   assert.deepEqual(
     toAnthropicTools([
       { name: 'bash', description: 'run', parameters: { type: 'object' } },
     ]),
     [{ name: 'bash', description: 'run', input_schema: { type: 'object' } }],
+  )
+})
+
+test('toAnthropicTools sends mcp_ names under their aliases in sent-name order', () => {
+  const tools = [
+    {
+      name: 'mcp_search_tools',
+      description: 'search',
+      parameters: { type: 'object' },
+    },
+    { name: 'bash', description: 'run', parameters: { type: 'object' } },
+    {
+      name: 'mcp_execute_tool',
+      description: 'execute',
+      parameters: { type: 'object' },
+    },
+  ]
+  const sent = toAnthropicTools(tools)
+  assert.deepEqual(
+    sent.map((tool) => tool.name),
+    ['bash', 'dsh_mcp_execute_tool', 'dsh_mcp_search_tools'],
+  )
+  assert.ok(
+    sent.every((tool) => !String(tool.name).startsWith('mcp_')),
+    'no sent tool name starts with mcp_',
+  )
+  assert.deepEqual(toAnthropicTools(tools), sent, 'repeated calls stay stable')
+  assert.deepEqual(
+    toAnthropicTools([...tools].reverse()),
+    sent,
+    'wire order does not depend on registration order',
   )
 })
 
@@ -1441,6 +1516,94 @@ test('toAnthropicTools sorts by name so the tools prefix survives registration o
     toAnthropicTools(schemas),
     'the wire order does not depend on the input order',
   )
+})
+
+test('toAnthropicMessages aliases replayed assistant tool calls and unregistered mcp_ calls', () => {
+  const aliases = toAnthropicToolAliases(['mcp_execute_tool', 'bash'])
+  const aliased = toAnthropicMessages(
+    [
+      message('assistant', [
+        toolCall('c1', 'mcp_execute_tool', '{"cmd":"ls"}'),
+      ]),
+    ],
+    aliases,
+  )
+  assert.equal(aliased[0].content[0].name, 'dsh_mcp_execute_tool')
+
+  // History-only calls, such as a tool no longer registered, are aliased by
+  // the same rule so a raw mcp_ name never reaches the request.
+  const unregistered = toAnthropicMessages([
+    message('assistant', [toolCall('c2', 'mcp_search_tools', '{"q":"x"}')]),
+  ])
+  assert.equal(unregistered[0].content[0].name, 'dsh_mcp_search_tools')
+
+  // A history-only alias that collides with a sent tool stays raw instead.
+  const collision = toAnthropicMessages(
+    [message('assistant', [toolCall('c3', 'mcp_search_tools', '{}')])],
+    toAnthropicToolAliases(['dsh_mcp_search_tools']),
+  )
+  assert.equal(collision[0].content[0].name, 'mcp_search_tools')
+})
+
+test('Anthropic translator restores a tool-use alias in every chunk', () => {
+  const reverse = new Map([['dsh_mcp_search_tools', 'mcp_search_tools']])
+  const chunks = drain(new AnthropicStreamTranslator(reverse), [
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: {
+        type: 'tool_use',
+        id: 'toolu-1',
+        name: 'dsh_mcp_search_tools',
+      },
+    },
+    {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'input_json_delta', partial_json: '{"q":' },
+    },
+    {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'input_json_delta', partial_json: '"x"}' },
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'content_block_start',
+      index: 1,
+      content_block: { type: 'tool_use', id: 'toolu-2', name: 'bash' },
+    },
+    {
+      type: 'content_block_delta',
+      index: 1,
+      delta: { type: 'input_json_delta', partial_json: '{}' },
+    },
+    { type: 'content_block_stop', index: 1 },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+    { type: 'message_stop' },
+  ])
+  const deltas = chunks.filter(
+    (chunk): chunk is Extract<StreamChunk, { type: 'tool-call-delta' }> =>
+      chunk.type === 'tool-call-delta',
+  )
+  assert.equal(deltas.length, 5)
+  assert.ok(
+    deltas
+      .filter((chunk) => chunk.index === 0)
+      .every((chunk) => chunk.name === 'mcp_search_tools'),
+    'the opening and every later delta carry the original name',
+  )
+  const toolBlocks = chunks.flatMap((chunk) =>
+    chunk.type === 'block-end' && chunk.block.type === 'tool-call'
+      ? [chunk.block]
+      : [],
+  )
+  assert.deepEqual(
+    toolBlocks.map((block) => block.name),
+    ['mcp_search_tools', 'bash'],
+    'the final call restores the alias and passes an unmapped name through',
+  )
+  assert.ok(!JSON.stringify(chunks).includes('dsh_mcp_search_tools'))
 })
 
 test('Anthropic translator: text + tool_use stream with usage before finish', () => {
