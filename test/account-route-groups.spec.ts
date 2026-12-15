@@ -16,6 +16,7 @@ import {
   readAccountRouteId,
 } from '../src/providers/account-preferences.js'
 import { ProviderSettingsStore } from '../src/provider-settings.js'
+import { subscriptionError } from '../src/llm-error.js'
 import {
   attachFailureAccount,
   CLAUDE_EXTRA_USAGE_REQUIRED,
@@ -79,7 +80,7 @@ class Raw extends LlmAdapter {
     if (this.failAccount === account)
       throw new LlmError('quota exhausted', 'RATE_LIMIT')
     if (this.extraUsageAccounts.has(account)) {
-      const error = new LlmError(
+      const error = subscriptionError(
         claudeExtraUsageMessage(),
         CLAUDE_EXTRA_USAGE_REQUIRED,
         { status: 400 },

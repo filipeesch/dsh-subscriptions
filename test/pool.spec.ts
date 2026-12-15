@@ -1110,7 +1110,7 @@ test('stream: request-fault failures rethrow without trying other accounts', asy
 test('stream: Claude extra-usage failures rethrow without trying other accounts', async () => {
   const codex = new FakeAdapter((_options, account) =>
     account === 'a1'
-      ? serveFail(new LlmError('extra usage', CLAUDE_EXTRA_USAGE_REQUIRED))
+      ? serveFail(subscriptionError('extra usage', CLAUDE_EXTRA_USAGE_REQUIRED))
       : serveOk('a2'),
   )
   const { pool, health } = makePool({ codex })
